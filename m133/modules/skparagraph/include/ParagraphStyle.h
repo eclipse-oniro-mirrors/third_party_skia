@@ -165,11 +165,18 @@ struct ParagraphStyle {
                this->fIsTrailingSpaceOptimized == rhs.fIsTrailingSpaceOptimized &&
                this->fEnableAutoSpace == rhs.fEnableAutoSpace &&
                this->fCompressHeadPunctuation == rhs.fCompressHeadPunctuation &&
+               this->fPunctuationOverflow == rhs.fPunctuationOverflow &&
                this->fVerticalAlignment == rhs.fVerticalAlignment &&
                this->fIncludeFontPadding == rhs.fIncludeFontPadding &&
                this->fFallbackLineSpacing == rhs.fFallbackLineSpacing &&
+               this->fOrphanCharOptimization == rhs.fOrphanCharOptimization &&
                nearlyEqual(this->fLineSpacing, rhs.fLineSpacing) &&
-               nearlyEqual(this->fTextSplitRatio, rhs.fTextSplitRatio);
+               nearlyEqual(this->fTextSplitRatio, rhs.fTextSplitRatio) &&
+               this->fUseLocaleForTextBreak == rhs.fUseLocaleForTextBreak &&
+               nearlyEqual(this->fFirstLineIndent, rhs.fFirstLineIndent) &&
+               this->fTailIndents == rhs.fTailIndents &&
+               this->fHeadIndents == rhs.fHeadIndents &&
+               this->fDisableSpacingForControlChar == rhs.fDisableSpacingForControlChar;
 #else
         return this->fHeight == rhs.fHeight &&
                this->fEllipsis == rhs.fEllipsis &&
@@ -258,12 +265,32 @@ struct ParagraphStyle {
     {
         fCompressHeadPunctuation = compressHeadPunctuation;
     }
+    bool getPunctuationOverflow() const { return fPunctuationOverflow; }
+    void setPunctuationOverflow(bool punctuationOverflow)
+    {
+        fPunctuationOverflow = punctuationOverflow;
+    }
     SkScalar getLineSpacing() const { return fLineSpacing; }
     void setLineSpacing(SkScalar lineSpacing) { fLineSpacing = lineSpacing; }
     bool getIncludeFontPadding() const { return fIncludeFontPadding; }
     void setIncludeFontPadding(bool includeFontPadding) { fIncludeFontPadding = includeFontPadding; }
     bool getFallbackLineSpacing() const { return fFallbackLineSpacing; }
     void setFallbackLineSpacing(bool fallbackLineSpacing) { fFallbackLineSpacing = fallbackLineSpacing; }
+    SkScalar getFirstLineIndent() const { return fFirstLineIndent; }
+    void setFirstLineIndent(SkScalar indent) { fFirstLineIndent = indent; }
+    const std::vector<double>& getTailIndents() const { return fTailIndents; }
+    void setTailIndents(const std::vector<double>& indents) { fTailIndents = indents; }
+    const std::vector<double>& getHeadIndents() const { return fHeadIndents; }
+    void setHeadIndents(const std::vector<double>& indents) { fHeadIndents = indents; }
+    bool getOrphanCharOptimization() const { return fOrphanCharOptimization; }
+    void setOrphanCharOptimization(bool orphanCharOptimization) { fOrphanCharOptimization = orphanCharOptimization; }
+    bool getUseLocaleForTextBreak() const { return fUseLocaleForTextBreak; }
+    void setUseLocaleForTextBreak(bool useLocaleForTextBreak) { fUseLocaleForTextBreak = useLocaleForTextBreak; }
+    bool getDisableSpacingForControlChar() const { return fDisableSpacingForControlChar; }
+    void setDisableSpacingForControlChar(bool disableSpacingForControlChar)
+    {
+        fDisableSpacingForControlChar = disableSpacingForControlChar;
+    }
 #endif
     bool getApplyRoundingHack() const { return fApplyRoundingHack; }
     void setApplyRoundingHack(bool value) { fApplyRoundingHack = value; }
@@ -291,10 +318,17 @@ private:
     bool fIsTrailingSpaceOptimized{false};
     bool fEnableAutoSpace{false};
     bool fCompressHeadPunctuation{false};
+    bool fPunctuationOverflow{false};
     TextVerticalAlign fVerticalAlignment{TextVerticalAlign::BASELINE};
     SkScalar fLineSpacing{0.0f};
+    SkScalar fFirstLineIndent{-1.0f};
+    std::vector<double> fTailIndents;
+    std::vector<double> fHeadIndents;
     bool fIncludeFontPadding{false};
     bool fFallbackLineSpacing{false};
+    bool fOrphanCharOptimization{false};
+    bool fUseLocaleForTextBreak{false};
+    bool fDisableSpacingForControlChar{false};
 #endif
 };
 }  // namespace textlayout

@@ -25,6 +25,9 @@ namespace skia {
 namespace textlayout {
 
 #ifdef ENABLE_TEXT_ENHANCE
+// Type alias for glyph range
+using GlyphRange = SkRange<size_t>;
+
 enum InternalState {
   kUnknown = 0,
   kIndexed = 1,     // Text is indexed
@@ -41,7 +44,7 @@ enum class UtfEncodeType {
 
 struct PathInfo {
     RSPath path;
-    TextStyle textStyle;
+    SkColor color;
     RSPoint point;
 };
 #endif
@@ -90,6 +93,8 @@ public:
 
     ParagraphStyle& getParagraphStyle() { return fParagraphStyle; }
 
+    virtual TextRange getUtf16TextRange() = 0;
+
     virtual skia_private::TArray<Block, true>& exportTextStyles() = 0;
 
     virtual void setState(InternalState state) = 0;
@@ -114,6 +119,17 @@ public:
     virtual bool canPaintAllText() const = 0;
 
     virtual std::string GetDumpInfo() const = 0;
+
+    virtual PositionWithAffinity getCharacterPositionAtCoordinate(SkScalar dx, SkScalar dy,
+        RSDrawing::TextEncoding encoding = RSDrawing::TextEncoding::UTF8) = 0;
+
+    // Returns the character range corresponding to the given glyph range
+    virtual TextRange getCharacterRangeForGlyphRange(size_t glyphStart, size_t glyphEnd,
+        GlyphRange* actualGlyphRange = nullptr, RSDrawing::TextEncoding encoding = RSDrawing::TextEncoding::UTF8) = 0;
+
+    // Returns the glyph range corresponding to the given character range
+    virtual GlyphRange getGlyphRangeForCharacterRange(size_t charStart, size_t charEnd,
+        TextRange* actualCharRange = nullptr, RSDrawing::TextEncoding encoding = RSDrawing::TextEncoding::UTF8) = 0;
 #endif
 
     bool didExceedMaxLines() { return fExceededMaxLines; }
@@ -360,7 +376,7 @@ public:
     virtual SkScalar detectIndents(size_t index) = 0;
 
     virtual SkScalar getTextSplitRatio() const = 0;
-    virtual std::vector<std::unique_ptr<TextLineBase>> GetTextLines() = 0;
+    virtual std::vector<std::shared_ptr<TextLineBase>> GetTextLines() = 0;
     virtual std::unique_ptr<Paragraph> CloneSelf() = 0;
     virtual size_t getUnicodeIndex(TextIndex index) const = 0;
     virtual const std::vector<SkUnichar>& unicodeText() const = 0;
@@ -373,7 +389,12 @@ public:
     virtual RSFontMetrics measureText() = 0;
     virtual bool GetLineFontMetrics(const size_t lineNumber, size_t& charNumber,
         std::vector<RSFontMetrics>& fontMetrics) = 0;
-    virtual std::vector<PathInfo> getTextPathByClusterRange(SkRange<size_t> range) = 0;
+    virtual std::pair<std::vector<PathInfo>, bool> getTextPathByClusterRange(SkRange<size_t> range) = 0;
+    virtual TextRange getLineUtf16TextRange(int lineNumber, bool includeSpaces) = 0;
+
+    void setLayoutConstraintsFlag(bool useLayoutConstraints) { fUseLayoutConstraints = useLayoutConstraints; }
+    void setLayoutConstraintsWidth(SkScalar width) { fConstraintsWidth = width; }
+    void setLayoutConstraintsHeight(SkScalar height) { fConstraintsHeight = height; }
 #else
     /** Returns the font that is used to shape the text at the position
      *
@@ -401,6 +422,9 @@ protected:
     SkScalar fGlyphsBoundsBottom;
     SkScalar fGlyphsBoundsLeft;
     SkScalar fGlyphsBoundsRight;
+    bool fUseLayoutConstraints{false};
+    SkScalar fConstraintsWidth{FLT_MAX};
+    SkScalar fConstraintsHeight{FLT_MAX};
 #endif
     bool fExceededMaxLines;
 };

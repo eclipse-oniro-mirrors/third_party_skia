@@ -16,6 +16,9 @@ declare_args() {
   paragraph_bench_enabled = false
 }
 
+if (is_arkui_x) {
+  skia_enable_skparagraph = false
+}
 config("skia_paragraph_config") {
   include_dirs = [
     "$skia_modules_root/skunicode",
@@ -25,6 +28,16 @@ config("skia_paragraph_config") {
 }
 
 ohos_static_library("skia_paragraph_ohos_new") {
+  if (current_os == "ohos") {
+    branch_protector_ret = "pac_ret"
+    sanitize = {
+      cfi = true
+      cfi_cross_dso = true
+      cfi_vcall_icall_only = true
+      debug = false
+    }
+  }
+
   part_name = "skia"
   subsystem_name = "thirdparty"
 
@@ -104,6 +117,7 @@ ohos_static_library("skia_paragraph_ohos_new") {
     "$skia_modules_root/skparagraph/src/TextStyle.cpp",
     "$skia_modules_root/skparagraph/src/TextTabAlign.cpp",
     "$skia_modules_root/skparagraph/src/TextWrapper.cpp",
+    "$skia_modules_root/skparagraph/src/TextWrapScorer.cpp",
     "$skia_modules_root/skparagraph/src/TypefaceFontProvider.cpp",
   ]
 

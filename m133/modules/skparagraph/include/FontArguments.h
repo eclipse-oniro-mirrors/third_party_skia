@@ -24,6 +24,12 @@ public:
 
 #ifdef ENABLE_TEXT_ENHANCE
     std::shared_ptr<RSTypeface> CloneTypeface(std::shared_ptr<RSTypeface> typeface) const;
+    const std::vector<SkFontArguments::VariationPosition::Coordinate>& getCoordinates() const {
+        return fCoordinates;
+    }
+    const std::vector<uint32_t>& getNormalizationListIndex() const {
+        return fNormalizationListIndex;
+    }
 #else
     sk_sp<SkTypeface> CloneTypeface(const sk_sp<SkTypeface>& typeface) const;
 #endif
@@ -39,6 +45,9 @@ private:
     std::vector<SkFontArguments::VariationPosition::Coordinate> fCoordinates;
     int fPaletteIndex;
     std::vector<SkFontArguments::Palette::Override> fPaletteOverrides;
+#ifdef ENABLE_TEXT_ENHANCE
+    std::vector<uint32_t> fNormalizationListIndex;
+#endif
 };
 
 }  // namespace textlayout

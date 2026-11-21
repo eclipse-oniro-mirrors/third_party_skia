@@ -182,13 +182,17 @@ struct RectStyle {
     SkScalar rightTopRadius{0.0f};
     SkScalar rightBottomRadius{0.0f};
     SkScalar leftBottomRadius{0.0f};
+    SkColor borderColor{0xFFFFFFFF}; // default border color: white, only used when borderWidth > 0
+    SkScalar borderWidth{0.0f};      // 0.0f means no border
 
     bool operator ==(const RectStyle& rhs) const {
         return color == rhs.color &&
             leftTopRadius == rhs.leftTopRadius &&
             rightTopRadius == rhs.rightTopRadius &&
             rightBottomRadius == rhs.rightBottomRadius &&
-            leftBottomRadius == rhs.leftBottomRadius;
+            leftBottomRadius == rhs.leftBottomRadius &&
+            borderColor == rhs.borderColor &&
+            borderWidth == rhs.borderWidth;
     }
 
     bool operator !=(const RectStyle& rhs) const {
@@ -196,7 +200,9 @@ struct RectStyle {
             leftTopRadius == rhs.leftTopRadius &&
             rightTopRadius == rhs.rightTopRadius &&
             rightBottomRadius == rhs.rightBottomRadius &&
-            leftBottomRadius == rhs.leftBottomRadius);
+            leftBottomRadius == rhs.leftBottomRadius &&
+            borderColor == rhs.borderColor &&
+            borderWidth == rhs.borderWidth);
     }
 };
 
@@ -286,6 +292,8 @@ public:
 #ifdef ENABLE_TEXT_ENHANCE
     RSFontStyle getFontStyle() const { return fFontStyle; }
     void setFontStyle(RSFontStyle fontStyle) { fFontStyle = fontStyle; }
+    RSFontEdging getFontEdging() const { return fFontEdging; }
+    void setFontEdging(RSFontEdging edging) { fFontEdging = edging; }
 #else
     SkFontStyle getFontStyle() const { return fFontStyle; }
     void setFontStyle(SkFontStyle fontStyle) { fFontStyle = fontStyle; }
@@ -351,6 +359,10 @@ public:
     RSTypeface* getTypeface() const { return fTypeface.get(); }
     std::shared_ptr<RSTypeface> refTypeface() const { return fTypeface; }
     void setTypeface(std::shared_ptr<RSTypeface> typeface) { fTypeface = std::move(typeface); }
+
+    // Font typefaces for priority shaping (takes precedence over font families)
+    const std::vector<std::shared_ptr<RSTypeface>>& getFontTypefaces() const { return fFontTypefaces; }
+    void setFontTypefaces(const std::vector<std::shared_ptr<RSTypeface>>& typefaces) { fFontTypefaces = typefaces; }
 #else
     SkTypeface* getTypeface() const { return fTypeface.get(); }
     sk_sp<SkTypeface> refTypeface() const { return fTypeface; }
@@ -382,6 +394,9 @@ public:
     bool isCustomSymbol() const { return fIsCustomSymbol; }
 
     void setCustomSymbol(bool state) { fIsCustomSymbol = state; }
+
+    bool isFakeBoldEnabled() const { return fIsFakeBoldEnabled; }
+    void setFakeBoldEnabled(bool enabled) { fIsFakeBoldEnabled = enabled; }
 
     TextBadgeType getTextBadgeType() const { return fBadgeType; }
 
@@ -452,6 +467,7 @@ private:
     SkScalar fMaxLineHeight{std::numeric_limits<float>::max()};
     SkScalar fMinLineHeight{0.0f};
     LineHeightStyle fLineHeightStyle{LineHeightStyle::kFontSize};
+    RSFontEdging fFontEdging = RSDrawing::FontEdging::ANTI_ALIAS;
 #endif
 
     TextBaseline fTextBaseline = TextBaseline::kAlphabetic;
@@ -466,7 +482,9 @@ private:
 
 #ifdef ENABLE_TEXT_ENHANCE
     bool fIsCustomSymbol{false};
+    bool fIsFakeBoldEnabled{true};
     std::shared_ptr<RSTypeface> fTypeface;
+    std::vector<std::shared_ptr<RSTypeface>> fFontTypefaces;
 #else
     sk_sp<SkTypeface> fTypeface;
 #endif

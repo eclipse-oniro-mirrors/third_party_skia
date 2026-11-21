@@ -17,14 +17,14 @@
         "features": [
             "skia_feature_product",
             "skia_feature_enable_pgo",
-            "skia_feature_enable_codemerge",
             "skia_feature_pgo_path",
             "skia_feature_zlib",
             "skia_feature_wuji_enable",
             "skia_feature_ace_enable_gpu",
             "skia_feature_upgrade",
             "skia_feature_hispeed_plugin",
-            "skia_feature_use_vulkan"
+            "skia_feature_use_vulkan",
+            "skia_feature_cfp_enable"
         ],
         "adapted_system_type": [ "standard" ],
         "rom": "",
@@ -41,10 +41,14 @@
                 "opengles",
                 "faultloggerd",
                 "icu",
+                "expat",
                 "graphic_2d",
                 "libpng",
                 "freetype",
-                "faultloggerd"
+                "vulkan-headers",
+                "faultloggerd",
+                "harfbuzz",
+                "vma"
             ],
             "third_party": [
                 "vulkan-headers"
@@ -56,19 +60,10 @@
             ],
             "inner_kits": [
                 {
-                    "name": "//third_party/skia/third_party/libjpeg-turbo:libjpeg"
-                },
-                {
                     "name": "//third_party/skia/m133/third_party/libjpeg-turbo:libjpegm133"
                 },
                 {
-                    "name": "//third_party/skia/third_party/piex:piex"
-                },
-                {
                     "name": "//third_party/skia/m133/third_party/piex:piexm133"
-                },
-                {
-                    "name": "//third_party/skia/third_party/libwebp:libwebp"
                 },
                 {
                     "name": "//third_party/skia/m133/third_party/libwebp:libwebpm133"
@@ -78,9 +73,6 @@
                 },
                 {
                     "name": "//third_party/skia:skia_canvaskit_static"
-                },
-                {
-                    "name": "//third_party/skia/m133/third_party/expat:expatm133"
                 },
                 {
                     "name": "//third_party/skia/m133/third_party/dng_sdk:dng_sdk"

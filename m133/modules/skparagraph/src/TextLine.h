@@ -45,6 +45,17 @@ struct IterateRunsContext {
     TextRange lineIntersection;
     EllipsisModal ellipsisMode{EllipsisModal::TAIL};
 };
+
+struct TailEllipsisContext {
+    SkScalar maxWidth{0};
+    WordBreakType wordBreakType{WordBreakType::NORMAL};
+    SkScalar width{0};
+    std::unique_ptr<Run> ellipsisRun;
+    RunIndex lastRun{EMPTY_RUN};
+    int wordCount{0};
+    bool inWord{false};
+    bool iterForWord{false};
+};
 #endif
 class TextLine {
 public:
@@ -145,8 +156,11 @@ public:
     Run* ellipsis() const { return fEllipsis.get(); }
     InternalLineMetrics sizes() const { return fSizes; }
     bool empty() const { return fTextExcludingSpaces.empty(); }
-
+#ifdef ENABLE_TEXT_ENHANCE
+    SkScalar spacesWidth() const { return widthWithEllipsisSpaces() - width(); }
+#else
     SkScalar spacesWidth() const { return fWidthWithSpaces - width(); }
+#endif
     SkScalar height() const { return fAdvance.fY; }
     SkScalar width() const {
         return fAdvance.fX + (fEllipsis != nullptr ? fEllipsis->fAdvance.fX : 0);
@@ -162,6 +176,8 @@ public:
     void setLineOffsetX(SkScalar x) {
         fOffset.set(x, fOffset.y());
     }
+    void shiftOffsetY(SkScalar offsetY) { fOffset.fY += offsetY; }
+    size_t getLineIndex() const { return fLineIndex; }
 #endif
 
     SkScalar alphabeticBaseline() const { return fSizes.alphabeticBaseline(); }
@@ -169,6 +185,8 @@ public:
     SkScalar baseline() const { return fSizes.baseline(); }
 #ifdef ENABLE_TEXT_ENHANCE
     void extendCoordinateRange(PositionWithAffinity& positionWithAffinity);
+    PositionWithAffinity getCharacterPositionAtCoordinate(SkScalar dx,
+        RSDrawing::TextEncoding encoding = RSDrawing::TextEncoding::UTF8);
 #endif
 
     using RunVisitor = std::function<bool(
@@ -208,13 +226,31 @@ public:
 
 #ifdef ENABLE_TEXT_ENHANCE
     void format(TextAlign align, SkScalar maxWidth, EllipsisModal ellipsisModal);
+    SkScalar trailingBorderGap() const;
+    SkScalar materializedBorderGapBefore(TextIndex textIndex) const;
+    SkScalar materializedClusterGapBefore(size_t clusterIndex) const;
+    SkScalar borderGapAfterRange(TextRange range, TextIndex queryEnd) const;
+    SkScalar trailingGhostAdvanceInRange(TextRange range) const;
     SkScalar autoSpacing();
+    SkScalar accumulateAutoSpacing(bool apply);
+    void rematerializeAutoSpacing(SkScalar removedSpacing);
+    void resetLineAutoSpacing(size_t resetStart);
+    bool isRTLPunctuationHanging(SkScalar delta, SkScalar maxWidth);
+    bool hasRTLTrailingWhiteSpace() const;
 #else
 	void format(TextAlign align, SkScalar maxWidth);
 #endif
     void paint(ParagraphPainter* painter, SkScalar x, SkScalar y);
     void visit(SkScalar x, SkScalar y);
+#ifdef ENABLE_TEXT_ENHANCE
     void ensureTextBlobCachePopulated();
+    void ensureTextStyleCachePopulated();
+    bool isSimpleTextBlobCase() const;
+    void buildSimpleTextBlobCache();
+    void buildComplexTextBlobCache();
+#else
+	void ensureTextBlobCachePopulated();
+#endif
 
     void createEllipsis(SkScalar maxWidth, const SkString& ellipsis, bool ltr);
 
@@ -229,6 +265,10 @@ public:
     void tailEllipsisUpdateEllipsis(Cluster& cluster, std::unique_ptr<Run>& ellipsisRun, const SkString& ellipsis,
         SkScalar width);
     void tailEllipsisUpdateLine(Cluster& cluster, SkScalar width, size_t clusterIndex);
+    void tailEllipsisShapeRun(Cluster& cluster, Cluster& ellipsisStyleCluster, TailEllipsisContext& ctx,
+        const SkString& ellipsis);
+    void tailEllipsisUpdateWordState(Cluster& cluster, TailEllipsisContext& ctx);
+    bool adjustTailEllipsisWidth(Cluster& cluster, size_t clusterIndex, TailEllipsisContext& ctx);
     void createHeadEllipsis(SkScalar maxWidth, const SkString& ellipsis, EllipsisModal ellipsisMode);
     void headEllipsisUpdateLine(std::unique_ptr<Run>& ellipsisRun, SkScalar width, ClusterIndex clusterIndex,
         EllipsisModal ellipsisMode);
@@ -242,7 +282,6 @@ public:
     void resetBlobShift(const Run& run);
     void shiftPlaceholderByVerticalAlignMode(Run& run, TextVerticalAlign VerticalAlignment);
     void shiftTextByVerticalAlignment(Run& run, TextVerticalAlign VerticalAlignment);
-    void applyPlaceholderVerticalShift();
     void applyVerticalShift();
     void updateBlobAndRunShift(Run& run);
     void refresh();
@@ -306,7 +345,7 @@ public:
         fTextBlobCachePopulated = textBlobCachePopulated;
     }
     SkScalar usingAutoSpaceWidth(const Cluster* cluster) const;
-    std::unique_ptr<TextLineBase> createTruncatedLine(double width, EllipsisModal ellipsisMode,
+    std::shared_ptr<TextLineBase> createTruncatedLine(double width, EllipsisModal ellipsisMode,
         const std::string& ellipsisStr);
 
     double getTrailingSpaceWidth() const;
@@ -319,6 +358,10 @@ public:
     void setBreakWithHyphen(bool breakWithHyphen);
     bool getBreakWithHyphen() const;
     void updateTextLinePaintAttributes();
+    void trimLine(size_t trimStart, SkScalar decreaseWidth);
+    SkScalar reflowFromPreviousLine(size_t wordBoundaryStart);
+    bool startWithIdeographic() const;
+    bool endWithIdeographic() const;
 #endif
 private:
 #ifdef ENABLE_TEXT_ENHANCE
@@ -331,6 +374,8 @@ private:
     };
 #endif
     void justify(SkScalar maxWidth);
+    bool adjustHeadEllipsisWidth(Cluster& cluster, SkScalar& width, ClusterIndex clusterIndex,
+                                  EllipsisModal ellipsisMode) const;
 
     void buildTextBlob(TextRange textRange, const TextStyle& style, const ClipContext& context);
     void paintBackground(ParagraphPainter* painter,
@@ -355,8 +400,21 @@ private:
     void shiftCluster(const Cluster* cluster, SkScalar shift, SkScalar prevShift);
 #ifdef ENABLE_TEXT_ENHANCE
     void paintRoundRect(ParagraphPainter* painter, SkScalar x, SkScalar y) const;
+    int paintRoundRectGroup(int startIndex,
+                            ParagraphPainter* painter,
+                            SkScalar x,
+                            SkScalar y) const;
+    SkRRect computeGroupRoundRect(const RoundRectAttr& startAttr,
+                                  bool hasBorder,
+                                  SkScalar left,
+                                  SkScalar right) const;
+    SkRRect computeTextTightRoundRect(const RoundRectAttr& startAttr,
+                                      SkScalar left,
+                                      SkScalar right,
+                                      SkScalar top,
+                                      SkScalar bottom) const;
     void spacingCluster(const Cluster* cluster, SkScalar spacing, SkScalar prevSpacing);
-    bool hasBackgroundRect(const RoundRectAttr& attr);
+    bool hasBackgroundRect(const RoundRectAttr& attr) const;
     void computeRoundRect(int& index, int& preIndex, std::vector<Run*>& groupRuns, Run* run);
     void prepareRoundRect();
     SkScalar calculateThickness(const TextStyle& style, const ClipContext& context);
@@ -366,6 +424,8 @@ private:
     SkRect getAllShadowsRect(SkScalar x, SkScalar y) const;
     void refreshLineRuns();
     void refreshLineEllipsis();
+    void refreshLineHyphen();
+    void refreshLineMetrics();
 #endif
 
     ParagraphImpl* fOwner;
@@ -393,6 +453,7 @@ private:
     bool fIsArcText;
     bool fArcTextState;
     bool fLastClipRunLtr;
+    size_t fLineIndex{EMPTY_INDEX};
 #endif
 
     LineMetricStyle fAscentStyle;
@@ -418,8 +479,17 @@ private:
         const Run* fVisitor_Run;
         size_t     fVisitor_Pos;
     };
+#ifdef ENABLE_TEXT_ENHANCE
+    void initRecordFields(TextBlobRecord& record, const TextStyle& style, const ClipContext& context);
+    void fillRecordGeometry(TextBlobRecord& record, const TextStyle& style, const ClipContext& context);
+    void detectAndSetEmoji(TextBlobRecord& record);
+    void logZeroBoundsDiagnostic(const TextRange& textRange, const ClipContext& context,
+                                 const std::shared_ptr<RSTextBlob>& blob);
+#endif
     bool fTextBlobCachePopulated;
 #ifdef ENABLE_TEXT_ENHANCE
+    std::vector<TextStyle> fTextStyleCache;
+    bool fTextStyleCachePopulated = false;
     DecorationContext fDecorationContext;
     std::vector<RoundRectAttr> fRoundRectAttrs = {};
     EllipsisModal fCreateTruncatedLineEllipsisModel = EllipsisModal::TAIL;

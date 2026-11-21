@@ -40,8 +40,13 @@ public:
         : fText(paragraph->fText.c_str(), paragraph->fText.size())
         , fPlaceholders(paragraph->fPlaceholders)
         , fTextStyles(paragraph->fTextStyles)
+#ifdef ENABLE_TEXT_ENHANCE
         , fParagraphStyle(paragraph->paragraphStyle())
-        , fLayoutRawWidth (paragraph->getLayoutRawWidth()) {
+        , fLayoutRawWidth(paragraph->getLayoutRawWidth())
+        , fLayoutConstraintsHeight(paragraph->fConstraintsHeight) {
+#else
+        , fParagraphStyle(paragraph->paragraphStyle()) {
+#endif
         fHash = computeHash();
     }
 
@@ -51,9 +56,14 @@ public:
         : fText(std::move(other.fText))
         , fPlaceholders(std::move(other.fPlaceholders))
         , fTextStyles(std::move(other.fTextStyles))
+#ifdef ENABLE_TEXT_ENHANCE
         , fParagraphStyle(std::move(other.fParagraphStyle))
         , fHash(other.fHash)
-        , fLayoutRawWidth (other.fLayoutRawWidth) {
+        , fLayoutRawWidth(other.fLayoutRawWidth)
+        , fLayoutConstraintsHeight(other.fLayoutConstraintsHeight) {
+#else
+        , fHash(other.fHash) {
+#endif
         other.fHash = 0;
     }
 
@@ -72,6 +82,8 @@ private:
     static uint32_t mix(uint32_t hash, uint32_t data);
     uint32_t computeHash() const;
 #ifdef ENABLE_TEXT_ENHANCE
+    void computeHashPlaceholders(uint32_t& hash) const;
+    void computeHashTextStyles(uint32_t& hash) const;
     void computeHashMix(uint32_t& hash) const;
 #endif
     SkString fText;
@@ -79,7 +91,10 @@ private:
     TArray<Block, true> fTextStyles;
     ParagraphStyle fParagraphStyle;
     uint32_t fHash;
+#ifdef ENABLE_TEXT_ENHANCE
     SkScalar fLayoutRawWidth;
+    SkScalar fLayoutConstraintsHeight;
+#endif
 };
 
 class ParagraphCacheValue {
@@ -96,7 +111,9 @@ public:
         , fHasWhitespacesInside(paragraph->fHasWhitespacesInside)
         , fTrailingSpaces(paragraph->fTrailingSpaces)
 #ifdef ENABLE_TEXT_ENHANCE
-        , fLayoutRawWidth(paragraph->fLayoutRawWidth) { }
+        , fLayoutRawWidth(paragraph->fLayoutRawWidth)
+        , fLayoutConstraintsHeight(paragraph->fConstraintsHeight)
+        , fHasBorderClusters(paragraph->fHasBorderClusters) {}
 #else
         { }
 #endif
@@ -130,11 +147,15 @@ public:
     // hash could be used to check if the entry has cached layout available
     LineBreakStrategy linebreakStrategy;
     WordBreakType wordBreakType;
-    std::vector<SkScalar> indents;
+    std::vector<double> indents;
+    std::vector<double> fTailIndents;
+    SkScalar fFirstLineIndent{-1.0f};
     SkScalar fLayoutRawWidth;
+    SkScalar fLayoutConstraintsHeight;
+    bool fHasBorderClusters;
     size_t maxlines;
-    bool hasEllipsis;
     EllipsisModal ellipsisModal;
+    std::u16string ellipsisUtf16;
 #endif
 };
 
@@ -150,6 +171,8 @@ void ParagraphCacheKey::computeHashMix(uint32_t& hash) const {
     hash = mix(hash, SkGoodHash()(relax(fParagraphStyle.getHeight())));
     hash = mix(hash, SkGoodHash()(fParagraphStyle.getTextDirection()));
     hash = mix(hash, SkGoodHash()(fParagraphStyle.getReplaceTabCharacters() ? 1 : 0));
+    hash = mix(hash, SkGoodHash()(fParagraphStyle.getTextTab().alignment));
+    hash = mix(hash, SkGoodHash()(relax(fParagraphStyle.getTextTab().location)));
 
     hash = mix(hash, SkGoodHash()(fParagraphStyle.getTextHeightBehavior()));
     hash = mix(hash, SkGoodHash()(relax(fParagraphStyle.getParagraphSpacing())));
@@ -159,6 +182,9 @@ void ParagraphCacheKey::computeHashMix(uint32_t& hash) const {
     hash = mix(hash, SkGoodHash()(relax(fParagraphStyle.getLineSpacing())));
     hash = mix(hash, SkGoodHash()(fParagraphStyle.getIncludeFontPadding()));
     hash = mix(hash, SkGoodHash()(fParagraphStyle.getFallbackLineSpacing()));
+    hash = mix(hash, SkGoodHash()(fParagraphStyle.getOrphanCharOptimization()));
+    hash = mix(hash, SkGoodHash()(fParagraphStyle.getUseLocaleForTextBreak()));
+    hash = mix(hash, SkGoodHash()(fParagraphStyle.getDisableSpacingForControlChar()));
 
     auto& strutStyle = fParagraphStyle.getStrutStyle();
     if (strutStyle.getStrutEnabled()) {
@@ -178,11 +204,25 @@ void ParagraphCacheKey::computeHashMix(uint32_t& hash) const {
     if (fParagraphStyle.getCompressHeadPunctuation()) {
         hash = mix(hash, SkGoodHash()(relax(fLayoutRawWidth)));
     }
+    hash = mix(hash, SkGoodHash()(fParagraphStyle.getPunctuationOverflow()));
+    if (fParagraphStyle.getPunctuationOverflow()) {
+        hash = mix(hash, SkGoodHash()(relax(fLayoutRawWidth)));
+    }
+    hash = mix(hash, SkGoodHash()(relax(fLayoutConstraintsHeight)));
 }
 
 uint32_t ParagraphCacheKey::computeHash() const {
     uint32_t hash = 0;
     hash = mix(hash, SkGoodHash()(TextGlobalConfig::UndefinedGlyphDisplayUseTofu()));
+    computeHashPlaceholders(hash);
+    computeHashTextStyles(hash);
+    computeHashMix(hash);
+    hash = mix(hash, SkGoodHash()(fText));
+    return hash;
+}
+
+void ParagraphCacheKey::computeHashPlaceholders(uint32_t& hash) const
+{
     for (auto& ph : fPlaceholders) {
         if (ph.fRange.width() == 0) {
             continue;
@@ -196,7 +236,10 @@ uint32_t ParagraphCacheKey::computeHash() const {
             hash = mix(hash, SkGoodHash()(relax(ph.fStyle.fBaselineOffset)));
         }
     }
+}
 
+void ParagraphCacheKey::computeHashTextStyles(uint32_t& hash) const
+{
     for (auto& ts : fTextStyles) {
         if (ts.fStyle.isPlaceholder()) {
             continue;
@@ -211,6 +254,10 @@ uint32_t ParagraphCacheKey::computeHash() const {
         for (auto& ff : ts.fStyle.getFontFamilies()) {
             hash = mix(hash, SkGoodHash()(ff));
         }
+        // Hash fontTypefaces for priority font shaping
+        for (const auto& typeface : ts.fStyle.getFontTypefaces()) {
+            hash = mix(hash, std::hash<std::shared_ptr<RSTypeface>>()(typeface));
+        }
         for (auto& ff : ts.fStyle.getFontFeatures()) {
             hash = mix(hash, SkGoodHash()(ff.fValue));
             hash = mix(hash, SkGoodHash()(ff.fName));
@@ -224,12 +271,9 @@ uint32_t ParagraphCacheKey::computeHash() const {
         hash = mix(hash, SkGoodHash()(relax(ts.fStyle.getMaxLineHeight())));
         hash = mix(hash, SkGoodHash()(relax(ts.fStyle.getMinLineHeight())));
         hash = mix(hash, SkGoodHash()(ts.fStyle.getLineHeightStyle()));
+        hash = mix(hash, SkGoodHash()(ts.fStyle.getFontEdging()));
+        hash = mix(hash, SkGoodHash()(relax(ts.fStyle.getBackgroundRect().borderWidth)));
     }
-
-    computeHashMix(hash);
-
-    hash = mix(hash, SkGoodHash()(fText));
-    return hash;
 }
 #else
 uint32_t ParagraphCacheKey::computeHash() const {
@@ -327,6 +371,19 @@ bool ParagraphCacheKey::operator==(const ParagraphCacheKey& other) const {
         return false;
     }
 
+#ifdef ENABLE_TEXT_ENHANCE
+    if (!(fParagraphStyle.getTextTab() == other.fParagraphStyle.getTextTab())) {
+        return false;
+    }
+    if (fParagraphStyle.getDisableSpacingForControlChar() != other.fParagraphStyle.getDisableSpacingForControlChar()) {
+        return false;
+    }
+#endif
+
+    if (fParagraphStyle.getEllipsisUtf16() != other.fParagraphStyle.getEllipsisUtf16()) {
+        return false;
+    }
+
     for (int i = 0; i < fTextStyles.size(); ++i) {
         auto& tsa = fTextStyles[i];
         auto& tsb = other.fTextStyles[i];
@@ -403,6 +460,7 @@ void ParagraphCache::updateTo(ParagraphImpl* paragraph, const Entry* entry) {
     }
 #ifdef ENABLE_TEXT_ENHANCE
     paragraph->hash() = entry->fValue->fKey.hash();
+    paragraph->fHasBorderClusters = entry->fValue->fHasBorderClusters;
 #endif
 }
 
@@ -433,13 +491,16 @@ void ParagraphCache::reset() {
 
 #ifdef ENABLE_TEXT_ENHANCE
 bool ParagraphCache::useCachedLayout(const ParagraphImpl& paragraph, const ParagraphCacheValue* value) {
-    if (value && value->indents == paragraph.fIndents &&
+    if (value && value->indents == paragraph.fHeadIndents &&
+        value->fTailIndents == paragraph.fTailIndents &&
+        nearlyEqual(paragraph.fFirstLineIndent, value->fFirstLineIndent) &&
         paragraph.getLineBreakStrategy() == value->linebreakStrategy &&
         paragraph.getWordBreakType() == value->wordBreakType &&
-        abs(paragraph.fLayoutRawWidth - value->fLayoutRawWidth) < 1.f &&
+        nearlyEqual(paragraph.fLayoutRawWidth, value->fLayoutRawWidth) &&
+        nearlyEqual(paragraph.fConstraintsHeight, value->fLayoutConstraintsHeight) &&
         paragraph.fParagraphStyle.getMaxLines() == value->maxlines &&
-        paragraph.fParagraphStyle.ellipsized() == value->hasEllipsis &&
         paragraph.fParagraphStyle.getEllipsisMod() == value->ellipsisModal &&
+        paragraph.fParagraphStyle.getEllipsisUtf16() == value->ellipsisUtf16 &&
         paragraph.fText.size() == value->fKey.text().size()) {
         return true;
     }
@@ -448,6 +509,11 @@ bool ParagraphCache::useCachedLayout(const ParagraphImpl& paragraph, const Parag
 
 void ParagraphCache::SetStoredLayout(ParagraphImpl& paragraph) {
     SkAutoMutexExclusive lock(fParagraphMutex);
+    if (paragraph.hasTabCharacter() ||
+        paragraph.getParagraphStyle().getCompressHeadPunctuation() ||
+        paragraph.getParagraphStyle().getVerticalAlignment() != TextVerticalAlign::BASELINE) {
+        return;
+    }
     auto key = ParagraphCacheKey(&paragraph);
     std::unique_ptr<Entry>* entry = fLRUCacheMap.find(key);
 
@@ -463,11 +529,7 @@ void ParagraphCache::SetStoredLayout(ParagraphImpl& paragraph) {
 }
 
 void ParagraphCache::SetStoredLayoutImpl(ParagraphImpl& paragraph, ParagraphCacheValue* value) {
-    if(paragraph.isNeedUpdateRunCache()) {
-        // Scenario of splitting runs during line breaking.
-        value->fRuns = paragraph.fRuns;
-        value->fClusters = paragraph.fClusters;
-    } else if (paragraph.fRuns.size() == value->fRuns.size()) {
+    if (paragraph.fRuns.size() == value->fRuns.size()) {
         // update PlaceholderRun metrics cache value for placeholder alignment
         for (size_t idx = 0; idx < value->fRuns.size(); ++idx) {
             value->fRuns[idx].fAutoSpacings = paragraph.fRuns[idx].fAutoSpacings;
@@ -481,6 +543,8 @@ void ParagraphCache::SetStoredLayoutImpl(ParagraphImpl& paragraph, ParagraphCach
     }
     value->fLines.clear();
     value->indents.clear();
+    value->fTailIndents.clear();
+    value->fFirstLineIndent = paragraph.fFirstLineIndent;
 
     for (auto& line : paragraph.fLines) {
         value->fLines.emplace_back(line.CloneSelf());
@@ -490,20 +554,29 @@ void ParagraphCache::SetStoredLayoutImpl(ParagraphImpl& paragraph, ParagraphCach
     paragraph.getIntrinsicSize(value->fMaxIntrinsicWidth, value->fMinIntrinsicWidth,
         value->fAlphabeticBaseline, value->fIdeographicBaseline,
         value->fExceededMaxLines);
-    for (auto& indent : paragraph.fIndents) {
+    for (auto& indent : paragraph.fHeadIndents) {
         value->indents.push_back(indent);
+    }
+    for (auto& tailIndent : paragraph.fTailIndents) {
+        value->fTailIndents.push_back(tailIndent);
     }
     value->linebreakStrategy = paragraph.getLineBreakStrategy();
     value->wordBreakType = paragraph.getWordBreakType();
     value->fLayoutRawWidth = paragraph.fLayoutRawWidth;
+    value->fLayoutConstraintsHeight = paragraph.fConstraintsHeight;
     value->maxlines = paragraph.fParagraphStyle.getMaxLines();
-    value->hasEllipsis = paragraph.fParagraphStyle.ellipsized();
     value->ellipsisModal = paragraph.fParagraphStyle.getEllipsisMod();
+    value->ellipsisUtf16 = paragraph.fParagraphStyle.getEllipsisUtf16();
 }
 
 bool ParagraphCache::GetStoredLayout(ParagraphImpl& paragraph) {
     TEXT_TRACE_FUNC();
     SkAutoMutexExclusive lock(fParagraphMutex);
+    if (paragraph.hasTabCharacter() ||
+        paragraph.getParagraphStyle().getCompressHeadPunctuation() ||
+        paragraph.getParagraphStyle().getVerticalAlignment() != TextVerticalAlign::BASELINE) {
+        return false;
+    }
     auto key = ParagraphCacheKey(&paragraph);
     std::unique_ptr<Entry>* entry = fLRUCacheMap.find(key);
     if (!entry || !*entry) {
@@ -551,6 +624,9 @@ bool ParagraphCache::GetStoredLayout(ParagraphImpl& paragraph) {
 bool ParagraphCache::findParagraph(ParagraphImpl* paragraph) {
 #ifdef ENABLE_TEXT_ENHANCE
     TEXT_TRACE_FUNC();
+    if (paragraph->hasTabCharacter()) {
+        return false;
+    }
 #endif
     if (!fCacheIsOn) {
         return false;
@@ -588,6 +664,9 @@ bool ParagraphCache::updateParagraph(ParagraphImpl* paragraph) {
     }
 
 #ifdef ENABLE_TEXT_ENHANCE
+    if (paragraph->hasTabCharacter()) {
+        return false;
+    }
     if (!canBeCached(paragraph)) {
         return false;
     }

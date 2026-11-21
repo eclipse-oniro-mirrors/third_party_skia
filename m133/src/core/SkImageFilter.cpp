@@ -28,11 +28,16 @@
 #include "src/core/SkWriteBuffer.h"
 #include "src/effects/colorfilters/SkColorFilterBase.h"
 
+#ifdef SKIA_OHOS_SVG_PROTECTION
+#include "modules/svg/src/SkSVGStackGuard.h"
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <optional>
 #include <utility>
+#include <vector>
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 // SkImageFilter - A number of the public APIs on SkImageFilter downcast to SkImageFilter_Base
@@ -162,6 +167,28 @@ SkImageFilter_Base::SkImageFilter_Base(sk_sp<SkImageFilter> const* inputs,
 
 SkImageFilter_Base::~SkImageFilter_Base() {
     SkImageFilterCache::Get()->purgeByImageFilter(this);
+#ifdef SKIA_OHOS_SVG_PROTECTION
+    std::vector<sk_sp<SkImageFilter>> pending;
+    pending.reserve(fInputs.count());
+    for (auto& input : fInputs) {
+        if (input) {
+            pending.push_back(std::move(input));
+        }
+    }
+ 
+    while (!pending.empty()) {
+        sk_sp<SkImageFilter> cur = std::move(pending.back());
+        pending.pop_back();
+        if (cur->unique()) {
+            auto* ifb = as_IFB(cur.get());
+            for (auto& input : ifb->fInputs) {
+                if (input) {
+                    pending.push_back(std::move(input));
+                }
+            }
+        }
+    }
+#endif
 }
 
 std::pair<sk_sp<SkImageFilter>, std::optional<SkRect>>
@@ -335,6 +362,12 @@ std::optional<skif::DeviceSpace<SkIRect>> SkImageFilter_Base::getOutputBounds(
 }
 
 SkImageFilter_Base::MatrixCapability SkImageFilter_Base::getCTMCapability() const {
+#ifdef SKIA_OHOS_SVG_PROTECTION
+    if (!sksvg::HasSufficientStackForRecursion(nullptr)) {
+        SkDebugf("SkImageFilter: insufficient stack for getCTMCapability recursion, skipping");
+        return MatrixCapability::kComplex;
+    }
+#endif
     MatrixCapability result = this->onGetCTMCapability();
     const int count = this->countInputs();
     for (int i = 0; i < count; ++i) {
@@ -350,6 +383,12 @@ skif::LayerSpace<SkIRect> SkImageFilter_Base::getChildInputLayerBounds(
         const skif::Mapping& mapping,
         const skif::LayerSpace<SkIRect>& desiredOutput,
         std::optional<skif::LayerSpace<SkIRect>> contentBounds) const {
+#ifdef SKIA_OHOS_SVG_PROTECTION
+    if (!sksvg::HasSufficientStackForRecursion(nullptr)) {
+        SkDebugf("SkImageFilter: insufficient stack for input layer bounds recursion, skipping");
+        return skif::LayerSpace<SkIRect>::Empty();
+    }
+#endif
     // The required input for childFilter filter, or 'contentBounds' intersected with
     // 'desiredOutput' if the filter is null and the source image is used (i.e. the identity filter)
     const SkImageFilter* childFilter = this->getInput(index);
@@ -373,6 +412,12 @@ std::optional<skif::LayerSpace<SkIRect>> SkImageFilter_Base::getChildOutputLayer
         int index,
         const skif::Mapping& mapping,
         std::optional<skif::LayerSpace<SkIRect>> contentBounds) const {
+#ifdef SKIA_OHOS_SVG_PROTECTION
+    if (!sksvg::HasSufficientStackForRecursion(nullptr)) {
+        SkDebugf("SkImageFilter: insufficient stack for output layer bounds recursion, skipping");
+        return skif::LayerSpace<SkIRect>::Empty();
+    }
+#endif
     // The output for just childFilter filter, or 'contentBounds' if the filter is null and
     // the source image is used (i.e. the identity filter applied to the source).
     const SkImageFilter* childFilter = this->getInput(index);
@@ -381,6 +426,12 @@ std::optional<skif::LayerSpace<SkIRect>> SkImageFilter_Base::getChildOutputLayer
 }
 
 skif::FilterResult SkImageFilter_Base::getChildOutput(int index, const skif::Context& ctx) const {
+#ifdef SKIA_OHOS_SVG_PROTECTION
+    if (!sksvg::HasSufficientStackForRecursion(nullptr)) {
+        SkDebugf("SkImageFilter: insufficient stack for filter image recursion, skipping");
+        return {};
+    }
+#endif
     const SkImageFilter* input = this->getInput(index);
     return input ? as_IFB(input)->filterImage(ctx) : ctx.source();
 }

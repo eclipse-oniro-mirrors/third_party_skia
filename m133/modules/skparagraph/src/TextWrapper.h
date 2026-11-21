@@ -34,6 +34,19 @@ class TextTabAlign;
 #endif
 
 class TextWrapper {
+#ifdef ENABLE_TEXT_ENHANCE
+    enum class TriggerFlag {
+        TRIGGERED,
+        NOT_TRIGGERED,
+        SKIP
+    };
+
+    enum class LayoutMode {
+        SIMPLE,
+        OPTIMIZE,
+    };
+#endif
+
     class ClusterPos {
     public:
         ClusterPos() : fCluster(nullptr), fPos(0) {}
@@ -91,8 +104,16 @@ class TextWrapper {
                 auto endIndex = (cluster)->textRange().end;
                 Cluster* endCluster = &owner->cluster(
                     std::min(owner->fClustersIndexFromCodeUnit[endIndex], owner->clusters().size() - 1));
-                TextStretch singleClusterStretch = TextStretch(cluster, metrics().getForceStrut());
-                result.push_back(singleClusterStretch);
+                if (cluster->isHardBreak() && !result.empty()) {
+                    // Hard break does not stand alone: merge it into the previous sub-stretch.
+                    // extend(Cluster*) ignores hard break metrics (matching Flutter behavior),
+                    // and fEnd advances to the hard break's endPos so endCluster()->isHardBreak()
+                    // still triggers fHardLineBreak downstream.
+                    result.back().extend(cluster);
+                } else {
+                    TextStretch singleClusterStretch = TextStretch(cluster, metrics().getForceStrut());
+                    result.push_back(singleClusterStretch);
+                }
                 cluster = endCluster;
             }
             return result;
@@ -267,6 +288,7 @@ private:
         TextAlign align{TextAlign::kLeft};
         bool needLineSpacing{false};
         SkScalar lineSpacing{0.0f};
+        LayoutMode layoutMode{LayoutMode::SIMPLE};
     };
 
     struct LineTextRanges {
@@ -278,6 +300,12 @@ private:
     };
 
     friend TextTabAlign;
+
+    // Action returned by lookAhead sub-functions to control the main loop
+    enum class LoopAction { CONTINUE, BREAK };
+
+    // lookAhead sub-functions
+    struct LookAheadContext;
 #endif
     TextStretch fWords;
     TextStretch fClusters;
@@ -317,15 +345,37 @@ private:
         fBrokeLineWithHyphen = false;
         fWordStretches.clear();
         fLineStretches.clear();
-        fStart = nullptr;
-        fEnd = nullptr;
 #endif
     }
 
 #ifdef ENABLE_TEXT_ENHANCE
-    void lookAhead(SkScalar maxWidth, Cluster* endOfClusters, bool applyRoundingHack, WordBreakType wordBreakType,
-                   bool needEllipsis);
-    void moveForward(bool hasEllipsis, bool breakAll); // breakAll = true, break occurs after each character
+    void lookAhead(SkScalar maxWidth, Cluster* endOfClusters, bool applyRoundingHack, WordBreakType wordBreakType);
+
+    // lookAhead sub-functions
+    void initLookAheadState();
+    void handleHeadPunctuation(Cluster* cluster);
+    void accumulateAutoSpacing(LookAheadContext& ctx, Cluster* cluster);
+    void accumulateBorderSpacing(LookAheadContext& ctx, Cluster* cluster);
+    // Overflow: returns LoopAction::CONTINUE to continue loop, LoopAction::BREAK to exit
+    LoopAction handleOverflowCluster(Cluster* cluster, LookAheadContext& ctx,
+                                       SkScalar widthBeforeCluster, TextTabAlign& textTabAlign);
+    LoopAction handleOverflowHyphenBreak(Cluster* cluster);
+    LoopAction handleOverflowWhitespaceBreak(Cluster* cluster, LookAheadContext& ctx,
+                                               TextTabAlign& textTabAlign);
+    LoopAction handleOverflowPlaceholder(Cluster* cluster, LookAheadContext& ctx);
+    // Returns true if lookAhead should proceed to fallback, false if hyphen break was found
+    bool attemptHyphenation(Cluster* cluster, LookAheadContext& ctx, SkScalar widthBeforeCluster);
+    // Looks ahead for the word boundary; fills the full/short word lengths and the word end
+    void measureTooLongWord(Cluster* cluster, LookAheadContext& ctx,
+                            SkScalar& nextWordLength, SkScalar& nextShortWordLength,
+                            Cluster*& wordEnd);
+    bool detectTooLongWord(Cluster* cluster, LookAheadContext& ctx);
+    void checkTooLongCluster(Cluster* cluster, LookAheadContext& ctx);
+    // Normal (non-overflow) cluster handling
+    LoopAction handleNormalCluster(Cluster* cluster, LookAheadContext& ctx,
+                                     SkScalar widthBeforeCluster, TextTabAlign& textTabAlign);
+
+    void moveForward(bool breakAll); // breakAll = true, break occurs after each character
     bool lookAheadByHyphen(Cluster* endOfClusters, SkScalar widthBeforeCluster, SkScalar maxWidth);
     uint64_t CalculateBestScore(std::vector<SkScalar>& widthOut,
         SkScalar maxWidth, ParagraphImpl* parent, size_t maxLines);
@@ -339,49 +389,66 @@ private:
     void initParent(ParagraphImpl* parent) { fParent = parent; }
     void pushToWordStretches();
     void pushToWordStretchesBatch();
-    void layoutLinesBalanced(
-        ParagraphImpl* parent, SkScalar maxWidth, const AddLineToParagraph& addLine);
-    void layoutLinesSimple(ParagraphImpl* parent, SkScalar maxWidth, const AddLineToParagraph& addLine);
+    void layoutLinesBalanced(SkScalar maxWidth, const AddLineToParagraph& addLine);
+    void layoutLinesSimple(SkScalar maxWidth, const AddLineToParagraph& addLine);
+    TriggerFlag triggerConstraintsLayout();
+    void checkConstraintsLayoutByTextStretch(TextStretch& lineStretch);
+    SkScalar calculateMaxLineLayoutWidth(const std::vector<SkScalar>& balancedWidths, SkScalar maxWidth);
+    std::vector<SkScalar> generateBalancedLayoutWidths();
     bool isNewWidthToBeSetMax();
     std::vector<SkScalar> generateWordsWidthInfo(const std::vector<TextStretch>& wordStretches);
     std::vector<std::pair<size_t, size_t>> generateLinesGroupInfo(
         const std::vector<float>& clustersWidth, SkScalar maxWidth);
-    void generateWordStretches(const SkSpan<Cluster>& span, WordBreakType wordBreakType);
+    void generateWordStretches(WordBreakType wordBreakType);
     void generateLineStretches(const std::vector<std::pair<size_t, size_t>>& linesGroupInfo,
         std::vector<TextStretch>& wordStretches);
     void preProcessingForLineStretches();
+    void handleMultiLineEllipsis(size_t maxLines);
+    void mergeStretchesUntilHardBreak(TextStretch& merged, size_t startIndex);
     void extendCommonCluster(Cluster* cluster, TextTabAlign& textTabAlign,
         SkScalar& totalFakeSpacing, WordBreakType wordBreakType);
     SkScalar getTextStretchTrimmedEndSpaceWidth(const TextStretch& stretch);
     void formalizedClusters(std::vector<TextStretch>& clusters, SkScalar limitWidth);
-    void generateTextLines(SkScalar maxWidth,
-                            const AddLineToParagraph& addLine,
-                            const SkSpan<Cluster>& span);
+    void generateTextLines(SkScalar maxWidth, const AddLineToParagraph& addLine);
     void initializeFormattingState(SkScalar maxWidth, const SkSpan<Cluster>& span);
     void processLineStretches(SkScalar maxWidth, const AddLineToParagraph& addLine);
     void finalizeTextLayout(const AddLineToParagraph& addLine);
     void prepareLineForFormatting(TextStretch& line);
     void formatCurrentLine(const AddLineToParagraph& addLine);
-    bool determineIfEllipsisNeeded();
+    void determineIfEllipsisNeeded();
+    void checkIsLastLine();
+    void checkNeedEllipsisByLastLine();
+    bool checkNeedEllipsisByMultiLineEllipsis();
+    void checkHardLineBreakByEllipsis();
     void trimLineSpaces();
-    void handleSpecialCases(bool needEllipsis);
+    void handleSpecialCases();
     void updateLineMetrics();
     void updatePlaceholderMetrics();
     void adjustLineMetricsForFirstLastLine();
     void applyStrutMetrics();
     LineTextRanges calculateLineTextRanges();
     SkScalar calculateLineHeight();
-    void addFormattedLineToParagraph(const AddLineToParagraph& addLine, bool needEllipsis);
+    void addFormattedLineToParagraph(const AddLineToParagraph& addLine);
     void updateIntrinsicWidths();
     bool shouldBreakFormattingLoop();
     bool isLastLine() const;
     void advanceToNextLine();
     void prepareForNextLine();
     void processRemainingClusters();
-    void handleHardBreak(float& lastWordLength);
+    void handleHardBreak(Cluster* cluster, float& lastWordLength);
     void handleWhitespaceBreak(Cluster* cluster, float& lastWordLength);
     void handlePlaceholder(Cluster* cluster, float& lastWordLength);
     void handleRegularCluster(Cluster* cluster, float& lastWordLength);
+    // Charges the exit border gap of the word ending right before breakCluster into
+    // lastWordLength before its commit into fMinIntrinsicWidth: a line starting with
+    // this word ends there, where a border box materializes its exit width into the
+    // line advance (trailingBorderGap), so the intrinsic width reserves it
+    // symmetrically to the enter gap charged in handleRegularCluster.
+    void chargeWordExitBorderGap(Cluster* breakCluster, float& lastWordLength);
+    bool handleHighQualityBreakAllPunctuation(Cluster* cluster,
+                                              Cluster* endOfClusters,
+                                              SkScalar widthBeforeCluster,
+                                              SkScalar maxWidth);
     void adjustMetricsForEmptyParagraph();
     void addFinalLineBreakIfNeeded(const AddLineToParagraph& addLine);
     void adjustFirstLastLineMetrics();
@@ -390,6 +457,8 @@ private:
     void moveForward(bool hasEllipsis);
 #endif
     void trimEndSpaces(TextAlign align);
+    bool handlePunctuationOverflow(Cluster* cluster, Cluster* endOfClusters,
+                                    SkScalar widthBeforeCluster, SkScalar maxWidth);
     std::tuple<Cluster*, size_t, SkScalar> trimStartSpaces(Cluster* endOfClusters);
     SkScalar getClustersTrimmedWidth();
 
@@ -406,6 +475,10 @@ private:
     Cluster* fStart{nullptr};
     Cluster* fEnd{nullptr};
     bool fIsLastLine{false};
+    bool fNeedEllipsis{false};
+    size_t fParentOriMaxLines{0};
+    SkScalar fTotalLineStretchesHeight{0.0f};
+    bool fCheckBalancedConstraintsLayout{false};
 #endif
 };
 }  // namespace textlayout

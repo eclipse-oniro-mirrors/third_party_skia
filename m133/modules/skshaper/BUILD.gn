@@ -35,6 +35,9 @@ if (skia_enable_skshaper) {
       deps = []
     }
     defines = [ "SKSHAPER_IMPLEMENTATION=1" ]
+    if (is_ohos && (target_cpu == "arm" || target_cpu == "arm64" || is_emulator)) {
+      defines += [ "SKIA_OHOS" ]
+    }
     sources = skia_shaper_primitive_sources
     if (skia_use_fonthost_mac) {
       sources += skia_shaper_coretext_sources
@@ -62,17 +65,31 @@ if (skia_enable_skshaper) {
     }
     if (skia_use_harfbuzz && skia_enable_skunicode) {
       sources += skia_shaper_harfbuzz_sources
+      if (!is_arkui_x) {
+        external_deps = [ "harfbuzz:harfbuzz_static" ]        
+      } else {
+        deps += [ "${skia_third_party_dir}/harfbuzz" ]
+      }
       if (!use_oh_skia) {
-        deps += [
-          "../skunicode",
-          "${skia_third_party_dir}/harfbuzz",
+        deps += [ "../skunicode" ]
+      }
+    }
+    if (is_ohos && !is_arkui_x) {
+      if (defined(external_deps)) {
+        external_deps += [
+          "hilog:libhilog",
+          "hitrace:hitrace_meter",
         ]
       } else {
-        if (skia_use_system_lib) {
-          external_deps = [ "harfbuzz:harfbuzz_static_for_skia" ]
-        } else {
-          deps += [ "${skia_third_party_dir}/harfbuzz" ]
-        }
+        external_deps = [
+          "hilog:libhilog",
+          "hitrace:hitrace_meter",
+        ]
+      }
+      if (is_component_build) {
+        external_deps += [ "bounds_checking_function:libsec_shared" ]
+      } else {
+        external_deps += [ "bounds_checking_function:libsec_static" ]
       }
     }
     configs += [ "../../:skia_private" ]

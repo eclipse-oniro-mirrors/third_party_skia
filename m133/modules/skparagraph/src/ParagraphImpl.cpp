@@ -53,6 +53,11 @@ constexpr float DEFAULT_FONT_TOP_PADDING_RATION = 0.128f;
 constexpr float DEFAULT_FONT_BOTTOM_PADDING_RATION = 0.027f;
 constexpr float TOP_PADDING_SCALE_RATION = 2.0f;
 constexpr float BOTTOM_PADDING_SCALE_RATION = 4.0f;
+const float ORPHAN_APPLICABLE_WIDTH_RATIO = 0.5;
+// Line index from which to consider lines as "balanced" (avoiding optimization)
+const int BALANCED_LINE_START_INDEX = 2;
+// Maximum width ratio difference to consider lines as balanced (0.5%)
+const float ORPHAN_BALANCED_LINE_WIDTH_RATIO = 0.005;
 #endif
 
 SkScalar littleRound(SkScalar a) {
@@ -200,6 +205,9 @@ ParagraphImpl::ParagraphImpl(const SkString& text,
         , fTrailingSpaces(0)
 {
     SkASSERT(fUnicode);
+#ifdef ENABLE_TEXT_ENHANCE
+    this->detectTabCharacter();
+#endif
 }
 
 ParagraphImpl::ParagraphImpl(const std::u16string& utf16text,
@@ -217,6 +225,9 @@ ParagraphImpl::ParagraphImpl(const std::u16string& utf16text,
 {
     SkASSERT(fUnicode);
     fText =  SkUnicode::convertUtf16ToUtf8(utf16text);
+#ifdef ENABLE_TEXT_ENHANCE
+    this->detectTabCharacter();
+#endif
 }
 
 ParagraphImpl::~ParagraphImpl() = default;
@@ -369,6 +380,9 @@ void ParagraphImpl::getIntrinsicSize(SkScalar& maxIntrinsicWidth, SkScalar& minI
 void ParagraphImpl::layout(SkScalar rawWidth) {
 #ifdef ENABLE_TEXT_ENHANCE
     TEXT_TRACE_FUNC();
+    if (fUseLayoutConstraints) {
+        rawWidth = fConstraintsWidth;
+    }
     fLineNumber = 1;
     fLayoutRawWidth = rawWidth;
 #endif
@@ -476,11 +490,17 @@ void ParagraphImpl::layout(SkScalar rawWidth) {
     }
 
     if (fState == kShaped) {
+        if (isNeedUpdateRunCache() && fOldWidth != floorWidth) {
+            paragraphCache->findParagraph(this);
+            setNeedUpdateRunCache(false);
+        }
         this->resetContext();
         this->resolveStrut();
         this->computeEmptyMetrics();
         this->fLines.clear();
 #ifdef ENABLE_TEXT_ENHANCE
+        // Initialize indents from ParagraphStyle
+        initIndentsFromStyle();
         // fast path
         if (!fHasLineBreaks && !fHasWhitespacesInside && fPlaceholders.size() == 1 &&
             (fRuns.size() == 1 && preCalculateSingleRunAutoSpaceWidth(floorWidth)) &&
@@ -499,8 +519,14 @@ void ParagraphImpl::layout(SkScalar rawWidth) {
 
     if (fState == kLineBroken) {
 #ifdef ENABLE_TEXT_ENHANCE
-        if (paragraphStyle().getVerticalAlignment() != TextVerticalAlign::BASELINE &&
-            paragraphStyle().getMaxLines() > 1) {
+        if (!fTextStyles.empty() &&
+            fTextStyles.begin()->fStyle.getLocale().contains("zh-Han") &&
+            paragraphStyle().getOrphanCharOptimization() &&
+            paragraphStyle().getStrutStyle().getWordBreakType() != WordBreakType::BREAK_ALL) {
+                fixOrphanedWords();
+        }
+
+        if (paragraphStyle().getVerticalAlignment() != TextVerticalAlign::BASELINE && fLines.size() > 1) {
             // Collect split info for crossing line's run
             std::deque<SplitPoint> splitPoints;
             generateSplitPointsByLines(splitPoints);
@@ -552,6 +578,140 @@ void ParagraphImpl::layout(SkScalar rawWidth) {
 }
 
 #ifdef ENABLE_TEXT_ENHANCE
+BlockIndex ParagraphImpl::findBlockByTextIndexReverse(TextIndex textIndex) {
+    for (int index = fTextStyles.size() - 1; index >= 0; --index) {
+        const auto& block = fTextStyles[index];
+        if (block.fRange.start > textIndex) {
+            continue;
+        }
+        return index;
+    }
+    return EMPTY_INDEX;
+}
+
+float ParagraphImpl::getClusterRangeWidth(ClusterRange clusterRange) {
+    size_t start = clusterRange.start;
+    size_t end = clusterRange.end;
+    if (start >= end || end >= clusters().size()) {
+        return 0;
+    }
+
+    float totalClusterWidth = 0.0f;
+    for (size_t i = start; i < end; ++i) {
+        totalClusterWidth += cluster(i).width();
+    }
+    return totalClusterWidth;
+}
+
+bool ParagraphImpl::shouldApplyOrphanByWidth(int applyLineIndex, ClusterIndex orphanWordStartClusterIndex) {
+    // The feature of orphan char is not triggering: orphan word cross three lines.
+    if (orphanWordStartClusterIndex < fLines[applyLineIndex - 1].clustersWithSpaces().start) {
+        return false;
+    }
+
+    // Balanced line: adjacent lines have the similar width
+    // The feature of orphan char is not triggering for balanced line
+    SkScalar preLineWidth = fLines[applyLineIndex - 1].width();
+    if (applyLineIndex >= BALANCED_LINE_START_INDEX && nearlyEqual(preLineWidth,
+        fLines[applyLineIndex - BALANCED_LINE_START_INDEX].width(),
+        preLineWidth * ORPHAN_BALANCED_LINE_WIDTH_RATIO)) {
+        return false;
+    }
+
+    SkScalar prePartOrphanWordWidth = getClusterRangeWidth({orphanWordStartClusterIndex,
+        fLines[applyLineIndex - 1].clustersWithSpaces().end});
+    SkScalar applyLineLastClusterWidth = cluster(fLines[applyLineIndex].clustersWithSpaces().end - 1).width();
+    SkScalar orphanedLinesWidthDiff = fLines[applyLineIndex].width() + 2 * prePartOrphanWordWidth -
+        preLineWidth - ORPHAN_APPLICABLE_WIDTH_RATIO * applyLineLastClusterWidth;
+    if (orphanedLinesWidthDiff > 0) {
+        return false;
+    }
+    return true;
+}
+
+bool ParagraphImpl::needsOrphanFixForLine(int lineIndex) const {
+    const TextLine& line = fLines[lineIndex];
+    if (fLines[lineIndex].ellipsis()) {
+        return false;
+    }
+
+    // 处理角标越界
+    if ((line.isLastLine() || line.endsWithHardLineBreak()) &&
+        (line.startWithIdeographic() || fLines[lineIndex - 1].endWithIdeographic())) {
+        return true;
+    }
+    return false;
+}
+
+SkRange<size_t> ParagraphImpl::getWordBoundaryClusterRange(unsigned offset) {
+    SkRange<size_t> wordUtf16Range = getWordBoundary(offset);
+    ensureUTF16Mapping();
+    return {clusterIndex(getUTF8Index(wordUtf16Range.start)), clusterIndex(getUTF8Index(wordUtf16Range.end))};
+}
+
+void ParagraphImpl::refreshLongestLine() {
+    fLongestLine = 0;
+    fLongestLineWithIndent = 0;
+    for (const auto& line: fLines) {
+        auto longestLine = std::max(line.width(), line.widthWithEllipsisSpaces());
+        fLongestLine = std::max(fLongestLine, longestLine);
+        fLongestLineWithIndent = std::max(fLongestLineWithIndent, longestLine + detectIndents(line.getLineIndex()) +
+            detectTailIndents(line.getLineIndex()));
+    }
+}
+
+void ParagraphImpl::fixOrphanedWords() {
+    if (fLines.size() <= 1) {
+        return;
+    }
+
+    bool modified = false;
+    for (int lineIndex = 1; lineIndex < fLines.size(); ++lineIndex) {
+        if (!needsOrphanFixForLine(lineIndex)) {
+            continue;
+        }
+
+        size_t firstWordStartOfLine = getWordBoundaryClusterRange(fLines[lineIndex].clustersWithSpaces().start).start;
+        if (firstWordStartOfLine == 0 || !shouldApplyOrphanByWidth(lineIndex, firstWordStartOfLine)) {
+            continue;
+        }
+
+        // The reflow below moves clusters across the line break, so the auto/border
+        // spacing materialized into both lines (Run::fAutoSpacings and the gap totals
+        // counted into their advances) goes stale: the line-start entry gap must move
+        // to the reflowed word part. Capture the totals currently materialized for the
+        // old ranges with a dry run to re-materialize both lines afterwards. Ellipsis
+        // lines re-derive their widths in ellipsis processing and are left alone.
+        const bool prevLineHasEllipsis = fLines[lineIndex - 1].ellipsis() != nullptr;
+        SkScalar prevLineSpacing = prevLineHasEllipsis ? 0.0f
+            : fLines[lineIndex - 1].accumulateAutoSpacing(false);
+        SkScalar currLineSpacing = fLines[lineIndex].accumulateAutoSpacing(false);
+
+        SkScalar adjustClusterWidth = fLines[lineIndex].reflowFromPreviousLine(firstWordStartOfLine);
+        SkScalar preOriLineHeight = fLines[lineIndex - 1].sizes().height();
+        fLines[lineIndex - 1].trimLine(firstWordStartOfLine, adjustClusterWidth);
+        SkScalar preAfterLineHeight = fLines[lineIndex - 1].sizes().height();
+        fLines[lineIndex].shiftOffsetY(preAfterLineHeight - preOriLineHeight);
+
+        // Re-materialize the spacing for the new ranges, previous line first: the
+        // materialization order follows line order so clusters shared by adjacent
+        // ghost ranges keep getting their shifts from the later line, exactly as at
+        // line creation.
+        if (!prevLineHasEllipsis) {
+            fLines[lineIndex - 1].rematerializeAutoSpacing(prevLineSpacing);
+        }
+        fLines[lineIndex].rematerializeAutoSpacing(currLineSpacing);
+
+        modified = true;
+    }
+
+    if (!modified) {
+        return;
+    }
+
+    refreshLongestLine();
+}
+
 void ParagraphImpl::includeFontPadding(
     bool isFirstLine, bool isLastLine, InternalLineMetrics& metrics, const TextRange& textRange) {
     if (!paragraphStyle().getIncludeFontPadding() || !(isFirstLine || isLastLine)) {
@@ -626,14 +786,15 @@ void ParagraphImpl::generateSplitPointsByLines(std::deque<SplitPoint>& splitPoin
         const TextLine& line = fLines[lineIndex];
         ClusterRange lineClusterRange = line.clustersWithSpaces();
         // Avoid abnormal split of the last line
-        if (lineIndex == (size_t)fLines.size() - 1) {
-            size_t lineEnd = line.clusters().end == 0 ? 0 : line.clusters().end - 1;
+        if (lineIndex == (size_t)fLines.size() - 1 && line.clusters().end > 0) {
+            size_t lineEnd = line.clusters().end - 1;
             lineClusterRange.end = cluster(lineEnd).run().clusterRange().end;
         }
         // Skip blank line
         if (lineClusterRange.empty()) {
             continue;
         }
+
         size_t lineStart = lineClusterRange.start;
         size_t lineEnd = lineClusterRange.end;
         // The next line's starting cluster index
@@ -668,8 +829,8 @@ std::optional<SplitPoint> ParagraphImpl::generateSplitPoint(const ClusterRange& 
 
     SplitPoint splitPoint;
     splitPoint.runIndex = startCluster.run().index();
-    splitPoint.headClusterIndex = startCluster.textRange().start;
-    splitPoint.tailClusterIndex = endCluster.textRange().end;
+    splitPoint.headTextIndex = startCluster.textRange().start;
+    splitPoint.tailTextIndex = endCluster.textRange().end;
     auto it = std::find_if(fLines.begin(), fLines.end(), [&](const TextLine& line) {
         return line.clustersWithSpaces().contains(clusterRange);
     });
@@ -690,18 +851,38 @@ void ParagraphImpl::generateRunsBySplitPoints(std::deque<SplitPoint>& splitPoint
             continue;
         }
 
-        while (!splitPoints.empty()) {
+        // Generate all split runs of this run before committing any of them, so a
+        // failed split point never leaves the run partially split (clusters already
+        // re-based to split runs that would be discarded).
+        skia_private::TArray<Run, false> pendingSplits;
+        bool splitFailed = false;
+        while (!splitPoints.empty() && splitPoints.front().runIndex == runIndex) {
             SplitPoint& splitPoint = splitPoints.front();
-            size_t splitRunIndex = splitPoint.runIndex;
-            if (splitRunIndex != runIndex) {
+            pendingSplits.push_back(Run{run, newRunGlobalIndex + pendingSplits.size()});
+            if (!run.generateSplitRun(pendingSplits.back(), splitPoint)) {
+                splitFailed = true;
                 break;
             }
-
-            Run splitRun{run, newRunGlobalIndex++};
-            run.generateSplitRun(splitRun, splitPoint);
-            updateSplitRunClusterInfo(splitRun, true);
-            runs.push_back(std::move(splitRun));
             splitPoints.pop_front();
+        }
+
+        if (!splitFailed && !pendingSplits.empty()) {
+            for (Run& splitRun : pendingSplits) {
+                updateSplitRunClusterInfo(splitRun, true);
+                runs.push_back(std::move(splitRun));
+            }
+            newRunGlobalIndex += pendingSplits.size();
+        } else {
+            // Fallback: generateSplitRun only copies data out of the original run,
+            // so the whole run is still intact. Keep it unsplit and drop all its
+            // split points to avoid losing glyphs and corrupting cluster info.
+            LOGE("Failed to generate split run, keep the whole run instead");
+            run.fIndex = newRunGlobalIndex++;
+            updateSplitRunClusterInfo(run, false);
+            runs.push_back(run);
+            while (!splitPoints.empty() && splitPoints.front().runIndex == runIndex) {
+                splitPoints.pop_front();
+            }
         }
     }
 }
@@ -717,28 +898,6 @@ void ParagraphImpl::splitRuns(std::deque<SplitPoint>& splitPoints) {
     }
     fRuns = std::move(newRuns);
     refreshLines();
-}
-
-void ParagraphImpl::splitRunsWhenCompressPunction(ClusterIndex clusterIndex) {
-    // Splits the head cluster of each line into a separate run.
-    std::deque<SplitPoint> splitPoints;
-    if (clusterIndex > 0) {
-        ClusterRange lastClusterRunClusterRange = cluster(clusterIndex - 1).run().clusterRange();
-        ClusterRange beforePuncSplitClusterRange = ClusterRange(lastClusterRunClusterRange.start, clusterIndex);
-        std::optional<SplitPoint> beforePuncSplitPoint = generateSplitPoint(beforePuncSplitClusterRange);
-        splitPoints.push_back(*beforePuncSplitPoint);
-    }
-    ClusterRange puncSplitClusterRange = ClusterRange(clusterIndex, clusterIndex + 1);
-    std::optional<SplitPoint> puncSplitPoint = generateSplitPoint(puncSplitClusterRange);
-    splitPoints.push_back(*puncSplitPoint);
-    // The clusters size includes one extra element at the paragraph end.
-    if (clusterIndex + 1 < clusters().size() - 1) {
-        ClusterRange nextClusterRunClusterRange = cluster(clusterIndex + 1).run().clusterRange();
-        ClusterRange afterPuncSplitClusterRange = ClusterRange(clusterIndex + 1, nextClusterRunClusterRange.end);
-        std::optional<SplitPoint> afterPuncSplitPoint = generateSplitPoint(afterPuncSplitClusterRange);
-        splitPoints.push_back(*afterPuncSplitPoint);
-    }
-    splitRuns(splitPoints);
 }
 
 bool ParagraphImpl::isShapedCompressHeadPunctuation(ClusterIndex clusterIndex)
@@ -765,17 +924,14 @@ bool ParagraphImpl::isShapedCompressHeadPunctuation(ClusterIndex clusterIndex)
     if (nearlyEqual(originCluster.width(), headCompressPuncRun->advances()[0].x())) {
         return false;
     }
-    // Split runs and replace run information in punctuation split.
-    splitRunsWhenCompressPunction(clusterIndex);
-    Run& fixedRun = originCluster.run();
-    TextRange splitedRange(fixedRun.clusterIndexes()[0] + fixedRun.fClusterStart,
-        fixedRun.clusterIndexes()[1] + fixedRun.fClusterStart);
-    if (splitedRange.start == originCluster.textRange().start && splitedRange.end == originCluster.textRange().end) {
-        SkScalar spacing = headCompressPuncRun->advances()[0].x() - originCluster.width();
-        originCluster.updateWidth(originCluster.width() + spacing);
-        fixedRun.setWidth(fixedRun.fAdvanceX() + spacing);
-        fixedRun.updateCompressedRunMeasureInfo(*headCompressPuncRun);
-    }
+     // Directly replace glyphs in the original run (no split, no refreshLines).
+    size_t glyphStart = originCluster.startPos();
+    size_t oldGlyphCount = originCluster.endPos() - originCluster.startPos();
+    originRun.replaceCompressedGlyphs(glyphStart, oldGlyphCount, *headCompressPuncRun);
+
+    // Update cluster width to reflect compressed advance.
+    originCluster.updateWidth(headCompressPuncRun->fAdvance.fX);
+
     return true;
 }
 
@@ -785,7 +941,7 @@ std::unique_ptr<Run> ParagraphImpl::shapeString(const SkString& str, const TextS
     auto shaped = [&](std::shared_ptr<RSTypeface> typeface, bool fallback) -> std::unique_ptr<Run> {
         ShapeHandler handler(textStyle.getHeight(), textStyle.getHalfLeading(), textStyle.getTotalVerticalShift(), str);
         RSFont font(typeface, textStyle.getCorrectFontSize(), 1, 0);
-        font.SetEdging(RSDrawing::FontEdging::ANTI_ALIAS);
+        font.SetEdging(textStyle.getFontEdging());
         font.SetHinting(RSDrawing::FontHinting::SLIGHT);
         font.SetSubpixel(true);
         std::unique_ptr<SkShaper> shaper = SkShapers::HB::ShapeDontWrapOrReorder(this->getUnicode(),
@@ -923,6 +1079,11 @@ void ParagraphImpl::paint(ParagraphPainter* painter, RSPath* path, SkScalar hOff
     }
 }
 
+TextRange ParagraphImpl::getUtf16TextRange() {
+    this->ensureUTF16Mapping();
+    return TextRange(0, getUTF16Index(fTextStyles.back().fRange.end));
+}
+
 TextRange ParagraphImpl::getEllipsisTextRange() {
     if (fState < kLineBroken) {
         return EMPTY_RANGE;
@@ -958,11 +1119,151 @@ void ParagraphImpl::resetContext() {
     fExceededMaxLines = false;
 }
 
-// shapeTextIntoEndlessLine is the thing that calls this method
-bool ParagraphImpl::computeCodeUnitProperties() {
 #ifdef ENABLE_TEXT_ENHANCE
-    TEXT_TRACE_FUNC();
+// Structure to hold email word enhancement state
+struct EmailWordEnhancementState {
+    size_t wordStart = 0;
+    bool foundAt = false;
+    bool foundDotAfterAt = false;
+};
+
+// Helper function to add soft line breaks for email word characters
+static void addSoftBreaksForEmailWord(
+    skia_private::TArray<SkUnicode::CodeUnitFlags, true>& properties, size_t wordStart, size_t wordEnd)
+{
+    for (size_t j = wordStart + 1; j < wordEnd; ++j) {
+        properties[j] |= SkUnicode::CodeUnitFlags::kSoftLineBreakBefore;
+    }
+}
+
+// Apply HighQuality + ByWord enhancement (email detection) for a single code unit
+static void applyHighQualityByWordEnhancementInLoop(
+    int textIndex,
+    const SkString& text,
+    skia_private::TArray<SkUnicode::CodeUnitFlags, true>& codeUnitProperties,
+    EmailWordEnhancementState& emailState)
+{
+    // Check if we hit a word boundary (space or end of text)
+    if (SkUnicode::hasSoftLineBreakFlag(codeUnitProperties[textIndex])) {
+        // Check if the word is an email (contains @ followed by .)
+        if (emailState.foundAt && emailState.foundDotAfterAt) {
+            // This is an email word, add soft breaks before each character (except first)
+            addSoftBreaksForEmailWord(codeUnitProperties, emailState.wordStart, textIndex);
+        }
+        // Reset for next word
+        emailState.wordStart = textIndex + 1;
+        emailState.foundAt = false;
+        emailState.foundDotAfterAt = false;
+    } else {
+        // Check for @ and . characters in order
+        if (textIndex < static_cast<int>(text.size())) {
+            if (text[textIndex] == '@') {
+                emailState.foundAt = true;
+            } else if (emailState.foundAt && text[textIndex] == '.') {
+                emailState.foundDotAfterAt = true;
+            }
+        }
+    }
+}
+
+// Process code unit properties with enhancements - member function version
+void ParagraphImpl::processCodeUnitsWithEnhancements() {
+    // Get some information about trailing spaces / hard line breaks
+    fTrailingSpaces = fText.size();
+    TextIndex firstWhitespace = EMPTY_INDEX;
+
+    // Initialize enhancement state and flags
+    EmailWordEnhancementState emailState;
+    bool useLocaleForTextBreak = this->paragraphStyle().getUseLocaleForTextBreak();
+    bool enableHighQuality = useLocaleForTextBreak &&
+        getLineBreakStrategy() == LineBreakStrategy::HIGH_QUALITY;
+
+    // Process all code units in a single loop
+    for (int i = 0; i < fCodeUnitProperties.size(); ++i) {
+        auto flags = fCodeUnitProperties[i];
+
+        // Track trailing spaces and whitespace
+        if (SkUnicode::hasPartOfWhiteSpaceBreakFlag(flags)) {
+            if (fTrailingSpaces == fText.size()) {
+                fTrailingSpaces = i;
+            }
+            if (firstWhitespace == EMPTY_INDEX) {
+                firstWhitespace = i;
+            }
+        } else {
+            fTrailingSpaces = fText.size();
+        }
+
+        // Track hard line breaks
+        if (SkUnicode::hasHardLineBreakFlag(flags)) {
+            fHasLineBreaks = true;
+        }
+        // Apply HighQuality + ByWord enhancement (email detection)
+        if (enableHighQuality) {
+            applyHighQualityByWordEnhancementInLoop(i, fText, fCodeUnitProperties, emailState);
+        }
+    }
+
+    // Handle end of text for email word enhancement
+    if (enableHighQuality && fText.size() > 0 && emailState.foundAt && emailState.foundDotAfterAt) {
+        // This is an email word, add soft breaks before each character (except first)
+        addSoftBreaksForEmailWord(fCodeUnitProperties, emailState.wordStart, fText.size());
+    }
+
+    if (firstWhitespace < fTrailingSpaces) {
+        fHasWhitespacesInside = true;
+    }
+}
 #endif
+
+// shapeTextIntoEndlessLine is the thing that calls this method
+#ifdef ENABLE_TEXT_ENHANCE
+bool ParagraphImpl::computeCodeUnitProperties() {
+    TEXT_TRACE_FUNC();
+    if (nullptr == fUnicode) {
+        return false;
+    }
+
+    fBidiRegions.clear();
+    // Get bidi regions
+    auto textDirection = fParagraphStyle.getTextDirection() == TextDirection::kLtr
+                              ? SkUnicode::TextDirection::kLTR
+                              : SkUnicode::TextDirection::kRTL;
+    if (!fUnicode->getBidiRegions(fText.c_str(), fText.size(), textDirection, &fBidiRegions)) {
+        return false;
+    }
+
+    // Collect all spaces and some extra information
+    // (and also substitute \t with a space while we are at it)
+    if (this->paragraphStyle().getUseLocaleForTextBreak()) {
+        // Use locale for text breaking when enabled
+        SkString locale = this->paragraphStyle().getTextStyle().getLocale();
+        if (!fUnicode->computeCodeUnitFlags(&fText[0],
+                                            fText.size(),
+                                            this->paragraphStyle().getReplaceTabCharacters() ||
+                                            (!(this->paragraphStyle().getTextTab().location < 1.0)),
+                                            locale.c_str(),
+                                            &fCodeUnitProperties)) {
+            return false;
+        }
+    } else {
+        // Don't use locale for text breaking
+        if (!fUnicode->computeCodeUnitFlags(&fText[0],
+                                            fText.size(),
+                                            this->paragraphStyle().getReplaceTabCharacters() ||
+                                            (!(this->paragraphStyle().getTextTab().location < 1.0)),
+                                            &fCodeUnitProperties)) {
+            return false;
+        }
+    }
+
+    // Process code units with all enhancements in a single loop
+    processCodeUnitsWithEnhancements();
+
+    return true;
+}
+#else
+bool ParagraphImpl::computeCodeUnitProperties() {
     if (nullptr == fUnicode) {
         return false;
     }
@@ -979,12 +1280,7 @@ bool ParagraphImpl::computeCodeUnitProperties() {
     // (and also substitute \t with a space while we are at it)
     if (!fUnicode->computeCodeUnitFlags(&fText[0],
                                         fText.size(),
-#ifdef ENABLE_TEXT_ENHANCE
-                                        this->paragraphStyle().getReplaceTabCharacters() ||
-                                        (!(this->paragraphStyle().getTextTab().location < 1.0)),
-#else
                                         this->paragraphStyle().getReplaceTabCharacters(),
-#endif
                                         &fCodeUnitProperties)) {
         return false;
     }
@@ -995,7 +1291,7 @@ bool ParagraphImpl::computeCodeUnitProperties() {
     for (int i = 0; i < fCodeUnitProperties.size(); ++i) {
         auto flags = fCodeUnitProperties[i];
         if (SkUnicode::hasPartOfWhiteSpaceBreakFlag(flags)) {
-            if (fTrailingSpaces  == fText.size()) {
+            if (fTrailingSpaces == fText.size()) {
                 fTrailingSpaces = i;
             }
             if (firstWhitespace == EMPTY_INDEX) {
@@ -1015,6 +1311,7 @@ bool ParagraphImpl::computeCodeUnitProperties() {
 
     return true;
 }
+#endif
 
 static bool is_ascii_7bit_space(int c) {
     SkASSERT(c >= 0 && c <= 127);
@@ -1276,6 +1573,10 @@ void ParagraphImpl::applySpacingAndBuildClusterTable() {
         SkScalar shift = 0;
         run.iterateThroughClusters([this, &run, &shift, &style](Cluster* cluster) {
             run.shift(cluster, shift);
+            if (codeUnitHasProperty(cluster->textRange().start, SkUnicode::CodeUnitFlags::kControl) &&
+                paragraphStyle().getDisableSpacingForControlChar()) {
+                return;
+            }
             shift += run.addSpacesEvenly(style.getLetterSpacing(), cluster);
         });
 #else
@@ -1324,7 +1625,13 @@ void ParagraphImpl::applySpacingAndBuildClusterTable() {
                         lastSpaceCluster = cluster;
                         wordSpacingPending = true;
                     }
+#ifdef ENABLE_TEXT_ENHANCE
+                } else if (wordSpacingPending &&
+                    (!paragraphStyle().getDisableSpacingForControlChar() ||
+                     !codeUnitHasProperty(cluster->textRange().start, SkUnicode::CodeUnitFlags::kControl))) {
+#else
                 } else if (wordSpacingPending) {
+#endif
                     SkScalar spacing = currentStyle->fStyle.getWordSpacing();
                     if (cluster->fRunIndex != lastSpaceCluster->fRunIndex) {
                         // If the last space cluster belongs to the previous run
@@ -1340,7 +1647,13 @@ void ParagraphImpl::applySpacingAndBuildClusterTable() {
                 }
             }
             // Process letter spacing
+#ifdef ENABLE_TEXT_ENHANCE
+            if (currentStyle->fStyle.getLetterSpacing() != 0 &&
+                (!paragraphStyle().getDisableSpacingForControlChar() ||
+                 !codeUnitHasProperty(cluster->textRange().start, SkUnicode::CodeUnitFlags::kControl))) {
+#else
             if (currentStyle->fStyle.getLetterSpacing() != 0) {
+#endif
                 shift += run.addSpacesEvenly(currentStyle->fStyle.getLetterSpacing(), cluster);
             }
 
@@ -1399,6 +1712,12 @@ void ParagraphImpl::buildClusterTable()
     }
     fClusters.reserve_exact(fClusters.size() + cluster_count);
 
+#ifdef ENABLE_TEXT_ENHANCE
+    BorderMarkState borderMarkState;
+    borderMarkState.valid = !fTextStyles.empty();
+    fHasBorderClusters = false;
+#endif
+
     // Walk through all the run in the direction of input text
     for (auto& run : fRuns) {
         auto runIndex = run.index();
@@ -1410,17 +1729,21 @@ void ParagraphImpl::buildClusterTable()
             }
             // There are no glyphs but we want to have one cluster
             fClusters.emplace_back(this, runIndex, 0ul, 1ul, this->text(run.textRange()), run.advance().fX, run.advance().fY);
+#ifdef ENABLE_TEXT_ENHANCE
+            markClusterBorder(fClusters.back(), run, borderMarkState);
+#endif
             fCodeUnitProperties[run.textRange().start] |= SkUnicode::CodeUnitFlags::kSoftLineBreakBefore;
             fCodeUnitProperties[run.textRange().end] |= SkUnicode::CodeUnitFlags::kSoftLineBreakBefore;
         } else {
             // Walk through the glyph in the direction of input text
 #ifdef ENABLE_TEXT_ENHANCE
-            run.iterateThroughClustersInTextOrder([&run, runIndex, this](size_t glyphStart,
-                                                                   size_t glyphEnd,
-                                                                   size_t charStart,
-                                                                   size_t charEnd,
-                                                                   SkScalar width,
-                                                                   SkScalar height) {
+            run.iterateThroughClustersInTextOrder(
+                [&run, &borderMarkState, runIndex, this](size_t glyphStart,
+                                                         size_t glyphEnd,
+                                                         size_t charStart,
+                                                         size_t charEnd,
+                                                         SkScalar width,
+                                                         SkScalar height) {
 #else
             run.iterateThroughClustersInTextOrder([runIndex, this](size_t glyphStart,
                                                                    size_t glyphEnd,
@@ -1436,6 +1759,9 @@ void ParagraphImpl::buildClusterTable()
                 }
                 SkSpan<const char> text(fText.c_str() + charStart, charEnd - charStart);
                 fClusters.emplace_back(this, runIndex, glyphStart, glyphEnd, text, width, height);
+#ifdef ENABLE_TEXT_ENHANCE
+                markClusterBorder(fClusters.back(), run, borderMarkState);
+#endif
                 fCodeUnitProperties[charStart] |= SkUnicode::CodeUnitFlags::kGlyphClusterStart;
             });
         }
@@ -1447,6 +1773,91 @@ void ParagraphImpl::buildClusterTable()
     fClustersIndexFromCodeUnit[fText.size()] = fClusters.size();
     fClusters.emplace_back(this, EMPTY_RUN, 0, 0, this->text({fText.size(), fText.size()}), 0, 0);
 }
+
+#ifdef ENABLE_TEXT_ENHANCE
+// Marks a freshly created cluster with the effective border width of its block's RectStyle
+// and a border-box segment id: a maximal run of adjacent clusters in one styleId + RectStyle
+// group, matching TextLine::paintRoundRectGroup merging. A cluster covered by several blocks
+// follows the block at its start (initLimitHeightParam precedent). Also raises the owning
+// run's border width to the maximum of its clusters for line-height reservation. Called at
+// cluster creation inside buildClusterTable so border state is settled at birth and no
+// second pass over the cluster table is needed. The trailing sentinel cluster is created
+// after the creation loop and therefore stays unmarked.
+void ParagraphImpl::markClusterBorder(Cluster& cluster, Run& run, BorderMarkState& state) {
+    if (!state.valid) {
+        return;
+    }
+    while (state.blockIndex + 1 < fTextStyles.size() &&
+           fTextStyles[state.blockIndex + 1].fRange.start <= cluster.textRange().start) {
+        ++state.blockIndex;
+    }
+    const TextStyle& style = fTextStyles[state.blockIndex].fStyle;
+    const RectStyle& rect = style.getBackgroundRect();
+    const bool hasBorder = rect.borderWidth > 0;
+    if (hasBorder) {
+        fHasBorderClusters = true;
+        const bool sameGroup =
+                state.prevHasBorder && style.getStyleId() == state.prevStyleId && rect == state.prevRect;
+        if (!sameGroup) {
+            ++state.segmentId;
+        }
+        cluster.setBorderWidth(rect.borderWidth);
+        cluster.setBorderSegmentId(state.segmentId);
+        run.setBorderWidth(std::fmax(run.borderWidth(), rect.borderWidth));
+    }
+    state.prevHasBorder = hasBorder;
+    state.prevStyleId = style.getStyleId();
+    state.prevRect = rect;
+}
+
+// Attempts the shaping fast path: whitelisted characters only, exactly one
+// placeholder, at most one LTR bidi region. On success the runs and the
+// cluster table are complete and the caller must not shape again. On failure
+// (or ineligibility) any partially shaped runs are rolled back and the shaper
+// is reset so the caller can fall back to harfbuzz.
+bool ParagraphImpl::tryShapeFastPath(OneLineShaper& oneLineShaper) {
+    if (fPlaceholders.size() != 1 || fBidiRegions.size() > 1) {
+        return false;
+    }
+    uint8_t bidiLevel = fBidiRegions.empty() ? 0 : fBidiRegions[0].level;
+    auto blockRange = this->findAllBlocks(TextRange(0, fText.size()));
+    // The fast path only supports LTR (even bidi level); RTL and the empty
+    // block range (no style covers the text) fall through to harfbuzz.
+    if (bidiLevel % 2 != 0 || blockRange.start >= fTextStyles.size()) {
+        return false;
+    }
+    SkSpan<Block> blocks(this->blocks(blockRange));
+    std::vector<FastPathSegment> segments;
+    if (blocks.empty() || !this->collectFastPathSegments(blocks, segments)) {
+        return false;
+    }
+
+    const int runsBeforeFastPath = fRuns.size();
+    const int fontSwitchesBeforeFastPath = fFontSwitches.size();
+    fRuns.reserve(fRuns.size() + static_cast<int>(segments.size()));
+
+    SkScalar advanceX = 0;
+    bool fastPathSuccess = true;
+    for (const auto& segment : segments) {
+        if (!oneLineShaper.shapeFastPath(segment, bidiLevel, advanceX)) {
+            fastPathSuccess = false;
+            break;
+        }
+    }
+
+    if (fastPathSuccess && oneLineShaper.unresolvedGlyphs() == 0) {
+        fUnresolvedGlyphs = oneLineShaper.unresolvedGlyphs();
+        this->applySpacingAndBuildClusterTable();
+        return true;
+    }
+
+    // Roll back the partially shaped fast path runs before falling back to harfbuzz
+    fRuns.pop_back_n(fRuns.size() - runsBeforeFastPath);
+    fFontSwitches.pop_back_n(fFontSwitches.size() - fontSwitchesBeforeFastPath);
+    oneLineShaper = OneLineShaper(this);
+    return false;
+}
+#endif
 
 bool ParagraphImpl::shapeTextIntoEndlessLine() {
 #ifdef ENABLE_TEXT_ENHANCE
@@ -1460,6 +1871,16 @@ bool ParagraphImpl::shapeTextIntoEndlessLine() {
     fFontSwitches.clear();
 
     OneLineShaper oneLineShaper(this);
+
+#ifdef ENABLE_TEXT_ENHANCE
+    if (this->tryShapeFastPath(oneLineShaper)) {
+        TEXT_LOGD("Use quick shape.");
+        return true;
+    } else {
+        TEXT_LOGD("Use standard shape.");
+    }
+#endif
+
     auto result = oneLineShaper.shape();
     fUnresolvedGlyphs = oneLineShaper.unresolvedGlyphs();
 
@@ -1471,19 +1892,64 @@ bool ParagraphImpl::shapeTextIntoEndlessLine() {
 #ifdef ENABLE_TEXT_ENHANCE
 void ParagraphImpl::setIndents(const std::vector<SkScalar>& indents)
 {
-    fIndents = indents;
+    fHeadIndents = std::vector<double>{indents.begin(), indents.end()};
+    fParagraphStyle.setHeadIndents(fHeadIndents);
+}
+
+void ParagraphImpl::initIndentsFromStyle()
+{
+    fFirstLineIndent = fParagraphStyle.getFirstLineIndent();
+    fTailIndents = fParagraphStyle.getTailIndents();
+    fHeadIndents = fParagraphStyle.getHeadIndents();
+    fParagraphStartLines.clear();
+    fParagraphStartLines.push_back(0);
+}
+
+bool ParagraphImpl::isParagraphFirstLine(size_t lineIndex) const
+{
+    return std::binary_search(fParagraphStartLines.begin(),
+                              fParagraphStartLines.end(),
+                              lineIndex);
+}
+
+bool ParagraphImpl::hasLegalHeadIndents()
+{
+    for (float indent: fHeadIndents) {
+        if (SkScalarNearlyZero(indent)) {
+            continue;
+        }
+        return true;
+    }
+    return false;
 }
 
 SkScalar ParagraphImpl::detectIndents(size_t index)
 {
-    SkScalar indent = 0.0;
-    if (fIndents.size() > 0 && index < fIndents.size()) {
-        indent = fIndents[index];
-    } else {
-        indent = fIndents.size() > 0 ? fIndents.back() : 0.0;
+    // Priority 1: first line indent (highest priority)
+    if (fFirstLineIndent >= 0 && isParagraphFirstLine(index)) {
+        return fFirstLineIndent;
     }
 
-    return indent;
+    // Priority 2: left indent array
+    if (!fHeadIndents.empty()) {
+        if (index < fHeadIndents.size()) {
+            return fHeadIndents[index];
+        }
+        return fHeadIndents.back();
+    }
+
+    return 0.0;
+}
+
+SkScalar ParagraphImpl::detectTailIndents(size_t index)
+{
+    if (fTailIndents.empty()) {
+        return 0.0;
+    }
+    if (index < fTailIndents.size()) {
+        return fTailIndents[index];
+    }
+    return fTailIndents.back();
 }
 
 void ParagraphImpl::positionShapedTextIntoLine(SkScalar maxWidth) {
@@ -1535,6 +2001,9 @@ void ParagraphImpl::positionShapedTextIntoLine(SkScalar maxWidth) {
         this->paragraphStyle().getParagraphSpacing() > 0) {
         heightWithParagraphSpacing += this->paragraphStyle().getParagraphSpacing();
     }
+    if (fUseLayoutConstraints && heightWithParagraphSpacing > fConstraintsHeight) {
+        return;
+    }
     auto clusterRange = ClusterRange(0, trailingSpaces);
     auto clusterRangeWithGhosts = ClusterRange(0, this->clusters().size() - 1);
     SkScalar offsetX = this->detectIndents(0);
@@ -1543,7 +2012,8 @@ void ParagraphImpl::positionShapedTextIntoLine(SkScalar maxWidth) {
     auto spacing = line.autoSpacing();
     auto longestLine = std::max(run.advance().fX, advance.fX) + spacing;
     setSize(heightWithParagraphSpacing, maxWidth, longestLine);
-    setLongestLineWithIndent(longestLine + offsetX);
+    SkScalar endIndent = detectTailIndents(0);
+    setLongestLineWithIndent(longestLine + offsetX + endIndent);
     setIntrinsicSize(run.advance().fX, advance.fX,
         fLines.empty() ? fEmptyMetrics.alphabeticBaseline() : fLines.front().alphabeticBaseline(),
         fLines.empty() ? fEmptyMetrics.ideographicBaseline() : fLines.front().ideographicBaseline(),
@@ -1553,7 +2023,6 @@ void ParagraphImpl::positionShapedTextIntoLine(SkScalar maxWidth) {
 void ParagraphImpl::breakShapedTextIntoLines(SkScalar maxWidth) {
     TEXT_TRACE_FUNC();
     resetAutoSpacing();
-    setNeedUpdateRunCache(false);
     TextWrapper textWrapper;
     textWrapper.breakTextIntoLines(
             this,
@@ -1583,7 +2052,8 @@ void ParagraphImpl::breakShapedTextIntoLines(SkScalar maxWidth) {
                             break;
                         case EllipsisModal::HEAD:
                         case EllipsisModal::MULTILINE_HEAD:
-                            line.createHeadEllipsis(noIndentWidth, this->getEllipsis(), fParagraphStyle.getEllipsisMod());
+                            line.createHeadEllipsis(noIndentWidth, this->getEllipsis(),
+                                fParagraphStyle.getEllipsisMod());
                             break;
                         case EllipsisModal::MIDDLE:
                         case EllipsisModal::MULTILINE_MIDDLE:
@@ -1725,7 +2195,8 @@ void ParagraphImpl::formatLines(SkScalar maxWidth) {
 #ifdef ENABLE_TEXT_ENHANCE
     size_t iLineNumber = 0;
     for (auto& line : fLines) {
-        SkScalar noIndentWidth = maxWidth - detectIndents(iLineNumber++);
+        SkScalar noIndentWidth = maxWidth - detectIndents(iLineNumber) - detectTailIndents(iLineNumber);
+        iLineNumber++;
         if (fParagraphStyle.getTextDirection() == TextDirection::kRtl) {
             line.setLineOffsetX(0);
         }
@@ -2170,8 +2641,8 @@ void ParagraphImpl::setState(InternalState state) {
     }
 }
 
+#ifdef ENABLE_TEXT_ENHANCE
 void ParagraphImpl::computeEmptyMetrics() {
-
     // The empty metrics is used to define the height of the empty lines
     // Unfortunately, Flutter has 2 different cases for that:
     // 1. An empty line inside the text
@@ -2184,24 +2655,26 @@ void ParagraphImpl::computeEmptyMetrics() {
         textStyle = fTextStyles.back().fStyle;
     }
 
-    auto typefaces = fontCollection()->findTypefaces(
-      textStyle.getFontFamilies(), textStyle.getFontStyle(), textStyle.getFontArguments());
-    auto typeface = typefaces.empty() ? nullptr : typefaces.front();
+    // Priority 1: Use fontTypefaces if provided (takes precedence over font families)
+    std::shared_ptr<RSTypeface> typeface = nullptr;
+    const auto& fontTypefaces = textStyle.getFontTypefaces();
+    if (!fontTypefaces.empty()) {
+        typeface = fontTypefaces.front();
+    }
 
-#ifdef ENABLE_TEXT_ENHANCE
+    // Priority 2: Use font families (fallback)
+    if (typeface == nullptr) {
+        auto typefaces = fontCollection()->findTypefaces(
+            textStyle.getFontFamilies(), textStyle.getFontStyle(), textStyle.getFontArguments());
+        typeface = typefaces.empty() ? nullptr : typefaces.front();
+    }
+
     RSFont font(typeface, textStyle.getFontSize(), 1, 0);
-#else
-    SkFont font(typeface, textStyle.getFontSize());
-#endif
     fEmptyMetrics = InternalLineMetrics(font, paragraphStyle().getStrutStyle().getForceStrutHeight());
 
     if (!paragraphStyle().getStrutStyle().getForceStrutHeight() &&
         textStyle.getHeightOverride()) {
-#ifdef ENABLE_TEXT_ENHANCE
         const auto intrinsicHeight = fEmptyMetrics.fDescent - fEmptyMetrics.fAscent + fEmptyMetrics.fLeading;
-#else
-        const auto intrinsicHeight = fEmptyMetrics.height();
-#endif
         const auto strutHeight = textStyle.getHeight() * textStyle.getFontSize();
         if (paragraphStyle().getStrutStyle().getHalfLeading()) {
             fEmptyMetrics.update(
@@ -2221,8 +2694,12 @@ void ParagraphImpl::computeEmptyMetrics() {
         // For an empty text we apply both TextHeightBehaviour flags
         // In case of non-empty paragraph TextHeightBehaviour flags will be applied at the appropriate place
         // We have to do it here because we skip wrapping for an empty text
-        auto disableFirstAscent = (paragraphStyle().getTextHeightBehavior() & TextHeightBehavior::kDisableFirstAscent) == TextHeightBehavior::kDisableFirstAscent;
-        auto disableLastDescent = (paragraphStyle().getTextHeightBehavior() & TextHeightBehavior::kDisableLastDescent) == TextHeightBehavior::kDisableLastDescent;
+        auto disableFirstAscent =
+            (paragraphStyle().getTextHeightBehavior() & TextHeightBehavior::kDisableFirstAscent) ==
+            TextHeightBehavior::kDisableFirstAscent;
+        auto disableLastDescent =
+            (paragraphStyle().getTextHeightBehavior() & TextHeightBehavior::kDisableLastDescent) ==
+            TextHeightBehavior::kDisableLastDescent;
         fEmptyMetrics.update(
             disableFirstAscent ? fEmptyMetrics.rawAscent() : fEmptyMetrics.ascent(),
             disableLastDescent ? fEmptyMetrics.rawDescent() : fEmptyMetrics.descent(),
@@ -2233,6 +2710,67 @@ void ParagraphImpl::computeEmptyMetrics() {
         fStrutMetrics.updateLineMetrics(fEmptyMetrics);
     }
 }
+#else
+void ParagraphImpl::computeEmptyMetrics() {
+
+    // The empty metrics is used to define the height of the empty lines
+    // Unfortunately, Flutter has 2 different cases for that:
+    // 1. An empty line inside the text
+    // 2. An empty paragraph
+    // In the first case SkParagraph takes the metrics from the default paragraph style
+    // In the second case it should take it from the current text style
+    bool emptyParagraph = fRuns.empty();
+    TextStyle textStyle = paragraphStyle().getTextStyle();
+    if (emptyParagraph && !fTextStyles.empty()) {
+        textStyle = fTextStyles.back().fStyle;
+    }
+
+    auto typefaces = fontCollection()->findTypefaces(
+        textStyle.getFontFamilies(), textStyle.getFontStyle(), textStyle.getFontArguments());
+    auto typeface = typefaces.empty() ? nullptr : typefaces.front();
+
+    SkFont font(typeface, textStyle.getFontSize());
+    fEmptyMetrics = InternalLineMetrics(font, paragraphStyle().getStrutStyle().getForceStrutHeight());
+
+    if (!paragraphStyle().getStrutStyle().getForceStrutHeight() &&
+        textStyle.getHeightOverride()) {
+        const auto intrinsicHeight = fEmptyMetrics.height();
+        const auto strutHeight = textStyle.getHeight() * textStyle.getFontSize();
+        if (paragraphStyle().getStrutStyle().getHalfLeading()) {
+            fEmptyMetrics.update(
+                fEmptyMetrics.ascent(),
+                fEmptyMetrics.descent(),
+                fEmptyMetrics.leading() + strutHeight - intrinsicHeight);
+        } else {
+            const auto multiplier = strutHeight / intrinsicHeight;
+            fEmptyMetrics.update(
+                fEmptyMetrics.ascent() * multiplier,
+                fEmptyMetrics.descent() * multiplier,
+                fEmptyMetrics.leading() * multiplier);
+        }
+    }
+
+    if (emptyParagraph) {
+        // For an empty text we apply both TextHeightBehaviour flags
+        // In case of non-empty paragraph TextHeightBehaviour flags will be applied at the appropriate place
+        // We have to do it here because we skip wrapping for an empty text
+        auto disableFirstAscent =
+            (paragraphStyle().getTextHeightBehavior() & TextHeightBehavior::kDisableFirstAscent) ==
+            TextHeightBehavior::kDisableFirstAscent;
+        auto disableLastDescent =
+            (paragraphStyle().getTextHeightBehavior() & TextHeightBehavior::kDisableLastDescent) ==
+            TextHeightBehavior::kDisableLastDescent;
+        fEmptyMetrics.update(
+            disableFirstAscent ? fEmptyMetrics.rawAscent() : fEmptyMetrics.ascent(),
+            disableLastDescent ? fEmptyMetrics.rawDescent() : fEmptyMetrics.descent(),
+            fEmptyMetrics.leading());
+    }
+
+    if (fParagraphStyle.getStrutStyle().getStrutEnabled()) {
+        fStrutMetrics.updateLineMetrics(fEmptyMetrics);
+    }
+}
+#endif
 
 SkString ParagraphImpl::getEllipsis() const {
 
@@ -2385,7 +2923,7 @@ bool ParagraphImpl::preCalculateSingleRunAutoSpaceWidth(SkScalar floorWidth)
 {
     SkScalar singleRunWidth = fRuns[0].fAdvance.fX;
     if (!isAutoSpaceEnabled()) {
-        return singleRunWidth <= floorWidth - this->detectIndents(0);
+        return singleRunWidth <= floorWidth - this->detectIndents(0) - this->detectTailIndents(0);
     }
     SkScalar totalFakeSpacing = 0.0f;
     ClusterIndex endOfClusters = fClusters.size();
@@ -2394,7 +2932,7 @@ bool ParagraphImpl::preCalculateSingleRunAutoSpaceWidth(SkScalar floorWidth)
             ? fClusters[cluster - 1].getFontSize() / AUTO_SPACING_WIDTH_RATIO : 0;
     }
     singleRunWidth += totalFakeSpacing;
-    return singleRunWidth <= floorWidth - this->detectIndents(0);
+    return singleRunWidth <= floorWidth - this->detectIndents(0) - this->detectTailIndents(0);
 }
 
 std::vector<TextBlobRecordInfo> ParagraphImpl::getTextBlobRecordInfo()
@@ -2425,6 +2963,11 @@ bool ParagraphImpl::canPaintAllText() const
 TArray<TextIndex> ParagraphImpl::countSurroundingGraphemes(TextRange textRange) const {
     textRange = textRange.intersection({0, fText.size()});
     TArray<TextIndex> graphemes;
+    if (textRange.start >= textRange.end || textRange.start >= fCodeUnitProperties.size()) {
+        TEXT_LOGW("Invalid text range[%{public}zu %{public}zu] code size %{public}d", textRange.start, textRange.end,
+            fCodeUnitProperties.size());
+        return graphemes;
+    }
     if ((fCodeUnitProperties[textRange.start] & SkUnicode::CodeUnitFlags::kGraphemeStart) == 0) {
         // Count the previous partial grapheme
         graphemes.emplace_back(textRange.start);
@@ -2582,6 +3125,14 @@ bool ParagraphImpl::getLineMetricsAt(int lineNumber, LineMetrics* lineMetrics) c
     }
     return true;
 }
+
+#ifdef ENABLE_TEXT_ENHANCE
+TextRange ParagraphImpl::getLineUtf16TextRange(int lineNumber, bool includeSpaces) {
+    ensureUTF16Mapping();
+    TextRange lineRange = getActualTextRange(lineNumber, includeSpaces);
+    return {getUTF16IndexWithOverflowCheck(lineRange.start), getUTF16IndexWithOverflowCheck(lineRange.end)};
+}
+#endif
 
 TextRange ParagraphImpl::getActualTextRange(int lineNumber, bool includeSpaces) const {
     if (lineNumber < 0 || lineNumber >= fLines.size()) {
@@ -2806,12 +3357,13 @@ RSFontMetrics ParagraphImpl::measureText()
     return metrics;
 }
 
-std::vector<std::unique_ptr<TextLineBase>> ParagraphImpl::GetTextLines() {
-    std::vector<std::unique_ptr<TextLineBase>> textLineBases;
-    for (auto& line: fLines) {
-        std::unique_ptr<TextLineBaseImpl> textLineBaseImplPtr =
-            std::make_unique<TextLineBaseImpl>(std::make_unique<TextLine>(std::move(line)));
-        textLineBases.emplace_back(std::move(textLineBaseImplPtr));
+std::vector<std::shared_ptr<TextLineBase>> ParagraphImpl::GetTextLines() {
+    std::vector<std::shared_ptr<TextLineBase>> textLineBases;
+    textLineBases.reserve(fLines.size());
+    for (int i = 0; i < fLines.size(); ++i) {
+        // Hand out the shared_ptr that owns each line: zero copy (refcount bump) and the
+        // returned TextLine stays alive independently of the paragraph (true shared ownership).
+        textLineBases.emplace_back(std::make_shared<TextLineBaseImpl>(fLines.sharedAt(i)));
     }
 
     return textLineBases;
@@ -2832,6 +3384,9 @@ size_t ParagraphImpl::prefixByteCountUntilChar(size_t index) {
 
 void ParagraphImpl::copyProperties(const ParagraphImpl& source) {
     fText = source.fText;
+#ifdef ENABLE_TEXT_ENHANCE
+    fHasTabCharacter = source.fHasTabCharacter;
+#endif
     fTextStyles = source.fTextStyles;
     fPlaceholders = source.fPlaceholders;
     fParagraphStyle = source.fParagraphStyle;
@@ -2884,6 +3439,17 @@ void ParagraphImpl::initUnicodeText() {
     this->fUnicodeText = convertUtf8ToUnicode(fText);
 }
 
+void ParagraphImpl::detectTabCharacter()
+{
+    fHasTabCharacter = false;
+    for (size_t i = 0; i < fText.size(); ++i) {
+        if (fText[i] == '\t') {
+            fHasTabCharacter = true;
+            return;
+        }
+    }
+}
+
 // Currently, only support to generate text and text shadow paint regions.
 // Can't accurately calculate the paint region of italic fonts(including fake italic).
 SkIRect ParagraphImpl::generatePaintRegion(SkScalar x, SkScalar y) {
@@ -2933,6 +3499,10 @@ std::unique_ptr<Paragraph> ParagraphImpl::CloneSelf()
     paragraph->fTextStyles = this->fTextStyles;
     paragraph->fPlaceholders = this->fPlaceholders;
     paragraph->fText = this->fText;
+#ifdef ENABLE_TEXT_ENHANCE
+    paragraph->fHasTabCharacter = this->fHasTabCharacter;
+    paragraph->fHasBorderClusters = this->fHasBorderClusters;
+#endif
 
     paragraph->fState = this->fState;
     paragraph->fRuns = this->fRuns;
@@ -2941,7 +3511,10 @@ std::unique_ptr<Paragraph> ParagraphImpl::CloneSelf()
     paragraph->fClustersIndexFromCodeUnit = this->fClustersIndexFromCodeUnit;
 
     paragraph->fWords = this->fWords;
-    paragraph->fIndents = this->fIndents;
+    paragraph->fFirstLineIndent = this->fFirstLineIndent;
+    paragraph->fTailIndents = this->fTailIndents;
+    paragraph->fHeadIndents = this->fHeadIndents;
+    paragraph->fParagraphStartLines = this->fParagraphStartLines;
     paragraph->fBidiRegions = this->fBidiRegions;
 
     paragraph->fUTF8IndexForUTF16Index = this->fUTF8IndexForUTF16Index;
@@ -3159,6 +3732,252 @@ bool ParagraphImpl::containsColorFontOrBitmap(SkTextBlob* textBlob) {
 }
 
 #ifdef ENABLE_TEXT_ENHANCE
+size_t ParagraphImpl::findNextUTF8Position(size_t utf8Pos) const
+{
+    // Use binary search to find the first UTF-8 position greater than utf8Pos.
+    auto it = std::upper_bound(fUTF8IndexForUTF16Index.begin(),
+                               fUTF8IndexForUTF16Index.end(),
+                               utf8Pos);
+    return (it != fUTF8IndexForUTF16Index.end()) ? *it : fText.size();
+}
+
+PositionWithAffinity ParagraphImpl::getCharacterPositionAtCoordinate(SkScalar dx, SkScalar dy,
+    RSDrawing::TextEncoding encoding) {
+    if (fText.isEmpty()) {
+        return {0, Affinity::kDownstream};
+    }
+    this->ensureUTF16Mapping();
+    for (auto& line : fLines) {
+        auto offsetY = line.offset().fY;
+        if ((dy >= (offsetY + line.height())) && (&line != &fLines.back())) {
+            continue;
+        }
+        auto result = line.getCharacterPositionAtCoordinate(dx, encoding);
+        return result;
+    }
+    return {0, Affinity::kDownstream};
+}
+
+// Template helper: find glyph range for char-to-glyph conversion
+template <typename Iterator>
+ParagraphImpl::CharToGlyphResult ParagraphImpl::findGlyphRangeForCharToGlyph(Iterator begin, Iterator end,
+    TextRange charRange, size_t clusterStart, size_t currentGlyphIndex) const
+{
+    size_t globalFirstGlyph = currentGlyphIndex;
+    size_t globalLastGlyph = currentGlyphIndex;
+    size_t adjustedCharStart = charRange.start;
+    size_t adjustedCharEnd = charRange.end;
+
+    auto it_start = std::upper_bound(begin, end, charRange.start - clusterStart);
+    if (it_start != begin) {
+        --it_start;
+    }
+    if (it_start != end) {
+        globalFirstGlyph = currentGlyphIndex + static_cast<size_t>(it_start - begin);
+        adjustedCharStart = *it_start + clusterStart;
+    }
+
+    auto it_end = std::lower_bound(it_start, end, charRange.end - clusterStart);
+    if (it_end != end) {
+        globalLastGlyph = currentGlyphIndex + static_cast<size_t>(it_end - begin);
+        adjustedCharEnd = *it_end + clusterStart;
+    }
+
+    CharToGlyphResult result;
+    result.glyphRange = GlyphRange(globalFirstGlyph, globalLastGlyph);
+    result.adjustedCharStart = adjustedCharStart;
+    result.adjustedCharEnd = adjustedCharEnd;
+    return result;
+}
+
+// Template helper: find glyph range for glyph-to-char conversion
+template <typename Iterator>
+GlyphRange ParagraphImpl::findGlyphRangeForGlyphToChar(Iterator begin, Iterator end,
+    TextRange charRange, size_t clusterStart, size_t currentGlyphIndex) const
+{
+    size_t adjustedGlyphStart = currentGlyphIndex;
+    size_t adjustedGlyphEnd = currentGlyphIndex;
+
+    auto it_start = std::lower_bound(begin, end, charRange.start - clusterStart);
+    if (it_start != end) {
+        adjustedGlyphStart = currentGlyphIndex + static_cast<size_t>(it_start - begin);
+    }
+
+    auto it_end = std::lower_bound(it_start, end, charRange.end - clusterStart);
+    if (it_end != end) {
+        adjustedGlyphEnd = currentGlyphIndex + static_cast<size_t>(it_end - begin);
+    }
+    return GlyphRange(adjustedGlyphStart, adjustedGlyphEnd);
+}
+
+// Unified glyph-to-char range processing (handles both LTR and RTL)
+void ParagraphImpl::processGlyphToCharRange(const Run& run, GlyphRange localGlyphRange,
+    size_t currentGlyphIndex, ProcessingContext& context)
+{
+    const uint32_t* clusterIndexes = run.fGlyphData->clusterIndexes.data();
+    const size_t clusterSize = run.fGlyphData->clusterIndexes.size();
+    const size_t clusterStart = run.fClusterStart;
+
+    // Calculate char range from glyph positions
+    size_t firstChar = clusterStart + clusterIndexes[localGlyphRange.start];
+    size_t lastChar = clusterStart + clusterIndexes[localGlyphRange.end];
+
+    // In RTL, cluster indexes are reversed
+    if (!run.leftToRight()) {
+        firstChar = clusterStart + clusterIndexes[clusterSize - 1 - localGlyphRange.start];
+        lastChar = clusterStart + clusterIndexes[clusterSize - 1 - localGlyphRange.end];
+    }
+
+    // Adjust to grapheme boundaries
+    size_t adjustedFirstChar = this->findPreviousGraphemeBoundary(firstChar);
+    size_t adjustedLastChar = this->findNextGraphemeBoundary(lastChar);
+    context.targetRange.updateRange(adjustedFirstChar, adjustedLastChar);
+
+    // Find corresponding glyph range
+    TextRange adjustedCharRange(adjustedFirstChar, adjustedLastChar);
+    GlyphRange glyphRange;
+    if (run.leftToRight()) {
+        glyphRange = findGlyphRangeForGlyphToChar(clusterIndexes, clusterIndexes + clusterSize,
+            adjustedCharRange, clusterStart, currentGlyphIndex);
+    } else {
+        glyphRange = findGlyphRangeForGlyphToChar(std::make_reverse_iterator(clusterIndexes + clusterSize),
+            std::make_reverse_iterator(clusterIndexes), adjustedCharRange, clusterStart, currentGlyphIndex);
+    }
+    context.actualRange.updateRange(glyphRange.start, glyphRange.end);
+}
+
+
+// Unified char-to-glyph range processing (handles both LTR and RTL)
+void ParagraphImpl::processCharToGlyphRange(const Run& run, size_t overlapStart,
+    size_t overlapEnd, size_t currentGlyphIndex, ProcessingContext& context)
+{
+    const uint32_t* clusterIndexes = run.fGlyphData->clusterIndexes.data();
+    const size_t clusterSize = run.fGlyphData->clusterIndexes.size();
+    const size_t clusterStart = run.fClusterStart;
+
+    // Adjust to grapheme boundaries
+    size_t adjustedStart = this->findPreviousGraphemeBoundary(overlapStart);
+    size_t adjustedEnd = this->findNextGraphemeBoundary(overlapEnd);
+
+    // Find corresponding glyph range and cluster-based character range
+    TextRange adjustedCharRange(adjustedStart, adjustedEnd);
+    CharToGlyphResult result;
+    if (run.leftToRight()) {
+        result = findGlyphRangeForCharToGlyph(clusterIndexes, clusterIndexes + clusterSize,
+            adjustedCharRange, clusterStart, currentGlyphIndex);
+    } else {
+        result = findGlyphRangeForCharToGlyph(std::make_reverse_iterator(clusterIndexes + clusterSize),
+            std::make_reverse_iterator(clusterIndexes), adjustedCharRange, clusterStart, currentGlyphIndex);
+    }
+
+    context.targetRange.updateRange(result.glyphRange.start, result.glyphRange.end);
+    context.actualRange.updateRange(result.adjustedCharStart, result.adjustedCharEnd);
+}
+
+TextRange ParagraphImpl::getCharacterRangeForGlyphRange(size_t glyphStart, size_t glyphEnd,
+    GlyphRange* actualGlyphRange, RSDrawing::TextEncoding encoding) {
+    if (fText.isEmpty() || fRuns.empty()) {
+        if (actualGlyphRange != nullptr) {
+            *actualGlyphRange = EMPTY_RANGE;
+        }
+        return EMPTY_RANGE;
+    }
+
+    ProcessingContext context;
+    size_t currentGlyphIndex = 0;
+    // Iterate through each run to find overlapping glyphs
+    for (const auto& run : fRuns) {
+        // Calculate the overlap between the requested glyph range and this run's glyph range
+        const size_t overlapStart = std::max(currentGlyphIndex, glyphStart);
+        const size_t overlapEnd = std::min(currentGlyphIndex + run.size(), glyphEnd);
+        if (overlapStart < overlapEnd) {
+            const size_t localGlyphStart = overlapStart - currentGlyphIndex;
+            const size_t localGlyphEnd = overlapEnd - currentGlyphIndex;
+            const size_t clusterSize = run.fGlyphData->clusterIndexes.size();
+            if (localGlyphEnd < clusterSize && localGlyphStart < clusterSize) {
+                processGlyphToCharRange(run, GlyphRange(localGlyphStart, localGlyphEnd), currentGlyphIndex, context);
+            }
+        }
+        currentGlyphIndex += run.size();
+        if (currentGlyphIndex >= glyphEnd) {
+            break;
+        }
+    }
+    if (context.targetRange.start == SIZE_MAX) {
+        if (actualGlyphRange != nullptr) {
+            *actualGlyphRange = EMPTY_RANGE;
+        }
+        return EMPTY_RANGE;
+    }
+    if (actualGlyphRange != nullptr) {
+        *actualGlyphRange = GlyphRange(context.actualRange.start, context.actualRange.end);
+    }
+    if (encoding == RSDrawing::TextEncoding::UTF16) {
+        this->ensureUTF16Mapping();
+        return TextRange(
+            this->getUTF16IndexWithOverflowCheck(context.targetRange.start),
+            this->getUTF16IndexWithOverflowCheck(context.targetRange.end)
+        );
+    }
+    return TextRange(context.targetRange.start, context.targetRange.end);
+}
+
+GlyphRange ParagraphImpl::getGlyphRangeForCharacterRange(size_t charStart, size_t charEnd,
+    TextRange* actualCharRange, RSDrawing::TextEncoding encoding) {
+    if (fText.isEmpty() || fRuns.empty()) {
+        if (actualCharRange != nullptr) {
+            *actualCharRange = EMPTY_RANGE;
+        }
+        return EMPTY_RANGE;
+    }
+
+    if (encoding == RSDrawing::TextEncoding::UTF16) {
+        this->ensureUTF16Mapping();
+        charStart = this->getUTF8Index(charStart);
+        charEnd = this->getUTF8Index(charEnd);
+
+        // If conversion resulted in collapsed range (e.g., surrogate pair),
+        // extend charEnd to the next UTF-8 position
+        if (charStart == charEnd) {
+            charEnd = this->findNextUTF8Position(charEnd);
+        }
+    }
+
+    ProcessingContext context;
+    size_t currentGlyphIndex = 0;
+    // Iterate through each run to find overlapping characters
+    for (const auto& run : fRuns) {
+        const TextRange runTextRange = run.textRange();
+        const size_t overlapStart = std::max(runTextRange.start, charStart);
+        const size_t overlapEnd = std::min(runTextRange.end, charEnd);
+        if (overlapStart < overlapEnd) {
+            processCharToGlyphRange(run, overlapStart, overlapEnd, currentGlyphIndex, context);
+        }
+        currentGlyphIndex += run.size();
+        if (runTextRange.start >= charEnd) {
+            break;
+        }
+    }
+
+    if (context.targetRange.start == SIZE_MAX) {
+        if (actualCharRange != nullptr) {
+            *actualCharRange = EMPTY_RANGE;
+        }
+        return EMPTY_RANGE;
+    }
+    if (actualCharRange != nullptr) {
+        if (encoding == RSDrawing::TextEncoding::UTF16) {
+            *actualCharRange = TextRange(
+                this->getUTF16IndexWithOverflowCheck(context.actualRange.start),
+                this->getUTF16IndexWithOverflowCheck(context.actualRange.end)
+            );
+        } else {
+            *actualCharRange = TextRange(context.actualRange.start, context.actualRange.end);
+        }
+    }
+    return GlyphRange(context.targetRange.start, context.targetRange.end);
+}
+
 std::string_view ParagraphImpl::GetState() const
 {
     static std::unordered_map<InternalState, std::string_view> state = {
@@ -3175,43 +3994,67 @@ std::string_view ParagraphImpl::GetState() const
 std::string ParagraphImpl::GetDumpInfo() const
 {
     std::ostringstream paragraphInfo;
-    paragraphInfo << "Paragraph dump:";
-    paragraphInfo << "Text sz:" << fText.size() << ",State:" << GetState()
+    paragraphInfo << "Paragraph dump:Text sz:" << fText.size() << ",State:" << GetState()
                   << ",TextDraw:" << (fSkipTextBlobDrawing ? "T" : "F") << ",";
     uint32_t glyphSize = 0;
     uint32_t runIndex = 0;
     for (auto& run : fRuns) {
-        paragraphInfo << "Run" << runIndex << " glyph sz:" << run.size()
-                      << ",rng[" << run.textRange().start << "-" << run.textRange().end << "),";
-        runIndex++;
+        // family/id come from the typeface; glyph IDs below are the shaping result
+        // copied verbatim into the drawn SkTextBlob (Run::copyTo), matching the RS.
+        auto typeface = run.font().GetTypeface();
+        paragraphInfo << "Run" << runIndex << " glyph sz:" << run.size() << ",rng["
+                      << run.textRange().start << "-" << run.textRange().end << "),family:"
+                      << (typeface ? typeface->GetFamilyName() : "null") << ",id:"
+                      << (typeface ? typeface->GetUniqueID() : 0) << ",";
+        paragraphInfo << "glyphs:[";
+        for (SkGlyphID g : run.glyphs()) {
+            paragraphInfo << g << " ";
+        }
+        paragraphInfo << "],";
         glyphSize += run.size();
+        runIndex++;
     }
     uint32_t blockIndex = 0;
     for (auto& block : fTextStyles) {
-        paragraphInfo << "Blk" << blockIndex
-                      << " rng[" << block.fRange.start << "-"<< block.fRange.end << ")"
-                      << ",sz:" << block.fStyle.getFontSize()
-                      << ",clr:" << std::hex << block.fStyle.getColor() << std::dec
-                      << ",ht:" << block.fStyle.getHeight()
-                      << ",wt:" << block.fStyle.getFontStyle().GetWeight()
-                      << ",wd:" << block.fStyle.getFontStyle().GetWidth()
-                      << ",slt:" << block.fStyle.getFontStyle().GetSlant() << ",";
+        const auto& style = block.fStyle;
+        paragraphInfo << "Blk" << blockIndex << " rng[" << block.fRange.start << "-"
+                      << block.fRange.end << "),sz:" << style.getFontSize() << ",clr:" << std::hex
+                      << style.getColor() << std::dec << ",ht:" << style.getHeight() << ",wt:"
+                      << style.getFontStyle().GetWeight() << ",wd:" << style.getFontStyle().GetWidth()
+                      << ",slt:" << style.getFontStyle().GetSlant() << ",";
         blockIndex++;
     }
     paragraphInfo << "Paragraph glyph sz:" << glyphSize << ",";
     uint32_t lineIndex = 0;
     for (auto& line : fLines) {
+        auto runs = line.getLineAllRuns();
         if (lineIndex > 0) {
             paragraphInfo << ",";
         }
-        auto runs = line.getLineAllRuns();
-        auto runSize = runs.size();
-        if (runSize !=0 ) {
-            paragraphInfo << "L" << lineIndex << " run rng:" << runs[0] << "-" << runs[runSize - 1];
+        if (!runs.empty()) {
+            paragraphInfo << "L" << lineIndex << " run rng:" << runs.front() << "-" << runs.back();
         }
         lineIndex++;
     }
     return paragraphInfo.str();
+}
+
+bool TypefaceHasWghtAxis(const RSFont& font)
+{
+    auto typeface = font.GetTypeface();
+    if (typeface == nullptr) {
+        return false;
+    }
+    int axisCount = typeface->GetVariationDesignPosition(nullptr, 0);
+    if (axisCount <= 0) {
+        return false;
+    }
+    std::vector<RSFontArguments::VariationPosition::Coordinate> coords(axisCount);
+    typeface->GetVariationDesignPosition(coords.data(), axisCount);
+    SkFourByteTag wghtTag = SkSetFourByteTag('w', 'g', 'h', 't');
+    return std::any_of(coords.begin(), coords.end(), [wghtTag](const auto& coord) {
+        return coord.axis == wghtTag;
+    });
 }
 
 /**
@@ -3222,38 +4065,40 @@ std::string ParagraphImpl::GetDumpInfo() const
  * @param textStyle The text style associated with the run.
  * @param pathInfo The vector to store the path information.
  */
-void addPathInfo(const Run* run, const ClusterRange& range, const SkPoint& offset, const TextStyle& textStyle,
+bool addPathInfo(const Run* run, const ClusterRange& range, const SkPoint& offset, const TextStyle& textStyle,
     std::vector<PathInfo>& pathInfo)
 {
+    bool allSuccess = true;
     const SkSpan<const SkGlyphID>& glyphs = run->glyphs();
     const SkSpan<const SkPoint>& offsets = run->offsets();
     const SkSpan<const SkPoint>& positions = run->positions();
     const RSFont& font = run->font();
+    RSFont pathFont = font;
+    pathFont.SetEmbolden(TypefaceHasWghtAxis(font) ? false : font.IsEmbolden());
     for (size_t i = 0; i < glyphs.size(); i++) {
         size_t glyphIndex = EMPTY_INDEX;
-        if (run->leftToRight()) {
-            glyphIndex = run->clusterRange().start + i;
-        } else {
-            glyphIndex = run->clusterRange().end - 1 - i;
-        }
+        glyphIndex = run->leftToRight() ? (run->clusterRange().start + i) : (run->clusterRange().end - 1 - i);
         if (glyphIndex < range.start || glyphIndex >= range.end) {
             continue;
         }
-        
+
         RSPath path;
-        if (font.GetPathForGlyph(glyphs[i], &path)) {
-            pathInfo.push_back({path, textStyle, {offset.fX + offsets[i].fX + positions[i].fX, offset.fY}});
+        if (pathFont.GetPathForGlyph(glyphs[i], &path)) {
+            pathInfo.push_back({path, textStyle.getColor(), {offset.fX + offsets[i].fX + positions[i].fX, offset.fY}});
         } else {
             TEXT_LOGE("Failed to get path for glyph [%{public}d]", glyphs[i]);
+            allSuccess = false;
         }
     }
+    return allSuccess;
 }
 
-void ParagraphImpl::addPathInfoFromLine(
+bool ParagraphImpl::addPathInfoFromLine(
     const TextLine& line, const ClusterRange& range, std::vector<PathInfo>& pathInfo)
 {
+    bool allSuccess = true;
     line.iterateThroughVisualRuns(TextLine::EllipsisReadStrategy::READ_REPLACED_WORD, false,
-        [this, &line, &range, &pathInfo](
+        [this, &line, &range, &pathInfo, &allSuccess](
             const Run* run, SkScalar runOffsetInLine, TextRange textRange, SkScalar* width){
             if (run->placeholderStyle() != nullptr) {
                 *width = run->advance().fX;
@@ -3261,8 +4106,15 @@ void ParagraphImpl::addPathInfoFromLine(
             }
             *width = line.iterateThroughSingleRunByStyles(TextLine::TextAdjustment::GlyphCluster, run,
                 runOffsetInLine, textRange, StyleType::kForeground,
-                [this, &line, &range, run, &pathInfo](
+                [this, &line, &range, run, &pathInfo, &allSuccess](
                 TextRange textRange, const TextStyle& style, const TextLine::ClipContext& context) {
+                    // Defensive: EMPTY_INDEX is not a valid text index.
+                    // It must never reach clusterIndex(), whose lookup is
+                    // bounds-checked and traps (SIGILL) on out-of-range input.
+                    if (textRange.start == EMPTY_INDEX || textRange.end == EMPTY_INDEX) {
+                        TEXT_LOGE("Abnormal textRange");
+                        return;
+                    }
                     ClusterRange boxClusterRange = {clusterIndex(textRange.start), clusterIndex(textRange.end)};
                     const auto& mixClusterRange = intersection(range, boxClusterRange);
                     if (mixClusterRange == EMPTY_RANGE) {
@@ -3277,26 +4129,371 @@ void ParagraphImpl::addPathInfoFromLine(
                     SkPoint fOffset = SkPoint::Make(line.offset().fX + context.fTextShift,
                         line.offset().fY + correctedBaseline -
                         (context.run ? context.run->fCompressionBaselineShift : 0));
-                    addPathInfo(run, mixClusterRange, fOffset, style, pathInfo);
+                    if (!addPathInfo(run, mixClusterRange, fOffset, style, pathInfo)) {
+                        allSuccess = false;
+                    }
             });
             return true;
         });
+    return allSuccess;
 }
 
-std::vector<PathInfo> ParagraphImpl::getTextPathByClusterRange(SkRange<size_t> range)
+std::pair<std::vector<PathInfo>, bool> ParagraphImpl::getTextPathByClusterRange(SkRange<size_t> range)
 {
     std::vector<PathInfo> pathInfo;
     if (range.start > range.end) {
-        return pathInfo;
+        return {pathInfo, false};
     }
     if (range.end > SkToSizeT(fClusters.size())) {
         range.end = SkToSizeT(fClusters.size());
     }
+    bool allSuccess = true;
     for (int i = 0; i < fLines.size(); i++) {
-        addPathInfoFromLine(fLines[i], range, pathInfo);
+        if (!addPathInfoFromLine(fLines[i], range, pathInfo)) {
+            allSuccess = false;
+        }
     }
-    return pathInfo;
+    return {pathInfo, allSuccess};
 }
+
+#ifdef ENABLE_TEXT_ENHANCE
+// Whitelist for the shaping fast path: only the classes below can skip harfbuzz.
+// Emoji is checked first because a few emoji-presentation codepoints (3030, 303D,
+// 3297, 3299) live inside the CJK ranges of the simplified chinese class.
+// Everything that needs real shaping is left out on purpose: combining marks,
+// ZWJ/variation-selector/keycap sequences, skin tone modifiers (1F3FB-1F3FF),
+// regional indicators (1F1E6-1F1FF, flag ligatures), and all complex scripts.
+
+// Sorted emoji-presentation ranges (BMP + SMP), equivalent to the emoji
+// whitelist that used to be a long if/else chain. Binary search avoids walking
+// every condition for non-emoji (and thus non-whitelisted) codepoints.
+static const SkRange<SkUnichar> kEmojiRanges[] = {
+    // BMP
+    {0x231A, 0x231B}, {0x23E9, 0x23EC}, {0x23F0, 0x23F0}, {0x23F3, 0x23F3},
+    {0x25AA, 0x25AB}, {0x25B6, 0x25B6}, {0x25C0, 0x25C0}, {0x25FB, 0x25FE},
+    {0x2600, 0x2604}, {0x260E, 0x260E}, {0x2611, 0x2611}, {0x2614, 0x2615},
+    {0x2618, 0x2618}, {0x261D, 0x261D}, {0x2620, 0x2620}, {0x2622, 0x2623},
+    {0x2626, 0x2626}, {0x262A, 0x262A}, {0x262E, 0x262F}, {0x2638, 0x263A},
+    {0x2640, 0x2640}, {0x2642, 0x2642}, {0x2648, 0x2653}, {0x265F, 0x2660},
+    {0x2663, 0x2663}, {0x2665, 0x2666}, {0x2668, 0x2668}, {0x267B, 0x267B},
+    {0x267E, 0x267F}, {0x2692, 0x2697}, {0x2699, 0x2699}, {0x269B, 0x269C},
+    {0x26A0, 0x26A1}, {0x26A7, 0x26A7}, {0x26AA, 0x26AB}, {0x26B0, 0x26B1},
+    {0x26BD, 0x26BE}, {0x26C4, 0x26C5}, {0x26C8, 0x26C8}, {0x26CE, 0x26CF},
+    {0x26D1, 0x26D1}, {0x26D3, 0x26D4}, {0x26E9, 0x26EA}, {0x26F0, 0x26F5},
+    {0x26F7, 0x26FA}, {0x26FD, 0x26FD}, {0x2702, 0x2702}, {0x2705, 0x2705},
+    {0x2708, 0x270D}, {0x270F, 0x270F}, {0x2712, 0x2712}, {0x2714, 0x2714},
+    {0x2716, 0x2716}, {0x271D, 0x271D}, {0x2721, 0x2721}, {0x2728, 0x2728},
+    {0x2733, 0x2734}, {0x2744, 0x2744}, {0x2747, 0x2747}, {0x274C, 0x274C},
+    {0x274E, 0x274E}, {0x2753, 0x2755}, {0x2757, 0x2757}, {0x2763, 0x2764},
+    {0x2795, 0x2797}, {0x27A1, 0x27A1}, {0x27B0, 0x27B0}, {0x27BF, 0x27BF},
+    {0x2934, 0x2935}, {0x2B05, 0x2B07}, {0x2B1B, 0x2B1C}, {0x2B50, 0x2B50},
+    {0x2B55, 0x2B55}, {0x3030, 0x3030}, {0x303D, 0x303D}, {0x3297, 0x3297},
+    {0x3299, 0x3299},
+    // SMP
+    {0x1F000, 0x1F0FF}, {0x1F200, 0x1F2FF}, {0x1F300, 0x1F3FA},
+    {0x1F400, 0x1F6FF}, {0x1F900, 0x1F9FF}, {0x1FA70, 0x1FAFF},
+};
+
+static bool isEmojiCodepoint(SkUnichar unicode) {
+    auto it = std::lower_bound(
+        std::begin(kEmojiRanges), std::end(kEmojiRanges), unicode,
+        [](const SkRange<SkUnichar>& range, SkUnichar value) {
+            return range.end < value;
+        });
+    return it != std::end(kEmojiRanges) && unicode >= it->start;
+}
+
+// Opening CJK brackets (〈《「『【〔〖〘〚（［｛｟) excluded from the fast path.
+// HarmonyOS Sans SC maps them to half-width glyphs through the raw cmap lookup,
+// while the full-width forms produced by the standard harfbuzz path come from
+// the GSUB 'calt' feature, which the fast path does not apply.
+constexpr SkUnichar kFastPathExcludedBrackets[] = {
+    0x3008, 0x300A, 0x300C, 0x300E, 0x3010, 0x3014, 0x3016, 0x3018, 0x301A,
+    0xFF08, 0xFF3B, 0xFF5B, 0xFF5F,
+};
+
+static bool isFastPathExcludedBracket(SkUnichar unicode) {
+    return std::binary_search(std::begin(kFastPathExcludedBrackets),
+                              std::end(kFastPathExcludedBrackets), unicode);
+}
+
+// Classifies the ASCII range (< 0x80): hard line breaks, other control
+// characters, the halfwidth space and ASCII digits. Any remaining ASCII
+// (Latin letters, halfwidth punctuation) is not in the whitelist.
+static FastPathCharClass classifyAsciiFastPathChar(SkUnichar unicode) {
+    // Hard line breaks (\n, \r) have no glyph of their own. They are transparent
+    // to segmentation (see collectFastPathSegments) and attach to the adjacent
+    // run, matching harfbuzz's control-codepoint handling.
+    if (unicode == 0x0A || unicode == 0x0D) {
+        return FastPathCharClass::kLineBreak;
+    }
+
+    if (unicode < 0x20) {
+        return FastPathCharClass::kUnsupported;
+    }
+
+    // Halfwidth space, common in Chinese text.
+    if (unicode == 0x20) {
+        return FastPathCharClass::kSimplifiedChinese;
+    }
+
+    // ASCII digits
+    if (unicode >= 0x30 && unicode <= 0x39) {
+        return FastPathCharClass::kASCIIDigits;
+    }
+
+    return FastPathCharClass::kUnsupported;
+}
+
+// Simplified chinese ranges: CJK Extension A, compat ideographs, CJK
+// punctuation/symbols and fullwidth forms. Latin/Greek/Cyrillic/general
+// punctuation/currency/math are excluded on purpose: they require shaping
+// (kerning/ligatures) that the fast path does not apply, which would
+// diverge from the harfbuzz result.
+static const SkRange<SkUnichar> kSimplifiedChineseRanges[] = {
+    {0x3000, 0x3029},  // CJK punctuation (excl. 302A-302F tone marks)
+    {0x3030, 0x303F},  // CJK symbols (3030/303D are emoji, caught earlier)
+    {0x3400, 0x4DBF},  // CJK Extension A
+    {0x4E00, 0x9FFF},  // CJK Unified Ideographs (hot path in classifyFastPathChar)
+    {0xF900, 0xFAFF},  // CJK Compat Ideographs
+    {0xFF00, 0xFF60},  // Fullwidth Forms
+};
+
+// True when unicode falls into one of kSimplifiedChineseRanges. Emoji and
+// excluded brackets inside those ranges (3030/303D and the opening brackets)
+// are checked before this in classifyFastPathChar and take precedence.
+static bool isSimplifiedChineseCodepoint(SkUnichar unicode) {
+    auto it = std::lower_bound(
+        std::begin(kSimplifiedChineseRanges), std::end(kSimplifiedChineseRanges), unicode,
+        [](const SkRange<SkUnichar>& range, SkUnichar value) {
+            return range.end < value;
+        });
+    return it != std::end(kSimplifiedChineseRanges) && unicode >= it->start;
+}
+
+FastPathCharClass ParagraphImpl::classifyFastPathChar(SkUnichar unicode) {
+    // Hot path: CJK Unified Ideographs — the overwhelming majority of Chinese
+    // text. A single range check avoids walking the emoji whitelist first
+    // (all emoji codepoints live outside this range).
+    if (unicode >= 0x4E00 && unicode <= 0x9FFF) {
+        return FastPathCharClass::kSimplifiedChinese;
+    }
+
+    // Any remaining ASCII (control characters, line breaks, space, digits,
+    // Latin letters, halfwidth punctuation) is classified without the emoji
+    // table so regular-path text does not pay the emoji lookup cost.
+    if (unicode < 0x80) {
+        return classifyAsciiFastPathChar(unicode);
+    }
+
+    // Emoji-presentation codepoints (BMP + SMP), resolved via a sorted range
+    // table with binary search instead of a long if/else chain.
+    if (isEmojiCodepoint(unicode)) {
+        return FastPathCharClass::kEmoji;
+    }
+
+    // Opening brackets must keep the full-width advance of the standard path,
+    // so they fall back to harfbuzz (see kFastPathExcludedBrackets above).
+    if (isFastPathExcludedBracket(unicode)) {
+        return FastPathCharClass::kUnsupported;
+    }
+
+    // Simplified chinese remainder, resolved like the emoji ranges above via
+    // a sorted range table with binary search.
+    if (isSimplifiedChineseCodepoint(unicode)) {
+        return FastPathCharClass::kSimplifiedChinese;
+    }
+
+    return FastPathCharClass::kUnsupported;
+}
+
+// True when the style requests a font family other than the HarmonyOS Sans
+// series or the collection defaults; such text is tagged as custom so that
+// the user-specified family shapes it with the highest priority
+static bool requestsCustomFont(const std::vector<SkString>& fontFamilies,
+                               const std::vector<SkString>& defaultFamilies) {
+    if (fontFamilies.empty() || fontFamilies == defaultFamilies) {
+        return false;
+    }
+    for (const auto& family : fontFamilies) {
+        if (!family.equals("HarmonyOS Sans SC") && !family.equals("Sans-serif")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Checks a block's text style for fast path eligibility (the style-level gates
+// that are independent of the character content).
+static bool isBlockStyleEligible(const TextStyle& style, const SkString& paragraphLocale) {
+    // Priority typefaces (custom symbols, HMSymbol etc.) are shaped by the
+    // full harfbuzz path; the fast path cannot honor them.
+    if (!style.getFontTypefaces().empty()) {
+        return false;
+    }
+    if (style.isCustomSymbol()) {
+        return false;
+    }
+    // Only simplified-chinese locales are safe for the fast path.
+    // Traditional chinese (Hant/TW/HK/MO) selects different glyph variants
+    // and other languages (ja/ko/en) may shape differently. Falls back to the
+    // paragraph-level locale, matching harfbuzz's LangIterator.
+    SkString locale = style.getLocale();
+    if (locale.isEmpty()) {
+        locale = paragraphLocale;
+    }
+    if (!locale.isEmpty()) {
+        bool isSimplifiedZh = locale.startsWith("zh") &&
+            !locale.contains("Hant") && !locale.contains("TW") &&
+            !locale.contains("HK") && !locale.contains("MO");
+        if (!isSimplifiedZh) {
+            return false;
+        }
+    }
+    if (!style.getFontFeatures().empty()) {
+        return false;
+    }
+    if (style.getLetterSpacing() != 0) {
+        return false;
+    }
+    if (style.getWordSpacing() != 0) {
+        return false;
+    }
+    return true;
+}
+
+// Segmentation state accumulated while scanning one block for fast path
+// segments: the segment currently being built, plus the leading line-break run
+// that has no preceding segment to attach to and must join the next one.
+struct FastPathScanState {
+    size_t fSegmentStart = 0;
+    FastPathCharClass fSegmentClass = FastPathCharClass::kUnsupported;
+    bool fHasPendingLineBreak = false;
+    size_t fPendingLineBreakStart = 0;
+};
+
+// Remembers where a leading line-break run starts so that it can join the
+// following run (harfbuzz keeps control characters in the current font run).
+static void recordFastPathLineBreak(size_t lineBreakOffset, FastPathScanState& state) {
+    if (state.fSegmentClass == FastPathCharClass::kUnsupported && !state.fHasPendingLineBreak) {
+        state.fHasPendingLineBreak = true;
+        state.fPendingLineBreakStart = lineBreakOffset;
+    }
+}
+
+// Opens the current segment on its first classified character (folding in the
+// pending leading line-break run, if any) or closes the previous segment when
+// the character class changes.
+static void advanceFastPathSegment(const Block& block, size_t charTextOffset,
+                                   FastPathCharClass charClass,
+                                   std::vector<FastPathSegment>& segments,
+                                   FastPathScanState& state) {
+    const size_t charTextStart = block.fRange.start + charTextOffset;
+    if (state.fSegmentClass == FastPathCharClass::kUnsupported) {
+        state.fSegmentClass = charClass;
+        state.fSegmentStart = state.fHasPendingLineBreak
+            ? block.fRange.start + state.fPendingLineBreakStart
+            : charTextStart;
+        state.fHasPendingLineBreak = false;
+    } else if (charClass != state.fSegmentClass) {
+        segments.emplace_back(FastPathSegment{
+            TextRange(state.fSegmentStart, charTextStart), state.fSegmentClass, &block});
+        state.fSegmentClass = charClass;
+        state.fSegmentStart = charTextStart;
+    }
+}
+
+// Emits the segment accumulated for the scanned block, merging it with the
+// previous segment when both would be shaped by the same run.
+static void finishFastPathBlockSegments(const Block& block, FastPathScanState& state,
+                                        std::vector<FastPathSegment>& segments) {
+    if (state.fSegmentClass == FastPathCharClass::kUnsupported && state.fHasPendingLineBreak) {
+        // The block consists only of line breaks: shape them with the block's
+        // own font, as harfbuzz would.
+        state.fSegmentClass = FastPathCharClass::kCustom;
+        state.fSegmentStart = block.fRange.start + state.fPendingLineBreakStart;
+    }
+    if (state.fSegmentClass == FastPathCharClass::kUnsupported) {
+        return;
+    }
+    TextRange segmentRange(state.fSegmentStart, block.fRange.end);
+    // Mirror OneLineShaper::iterateThroughFontStyles: adjacent blocks whose
+    // shaping attributes match are shaped as a single run, so extend the
+    // previous segment instead of emitting a separate one.
+    if (!segments.empty()) {
+        FastPathSegment& prev = segments.back();
+        if (prev.fClass == state.fSegmentClass && prev.fRange.end == segmentRange.start &&
+            prev.fBlock->fStyle.matchOneAttribute(StyleType::kFont, block.fStyle)) {
+            prev.fRange.end = segmentRange.end;
+            return;
+        }
+    }
+    segments.emplace_back(FastPathSegment{segmentRange, state.fSegmentClass, &block});
+}
+
+// Scans one block for fast path eligibility and appends its segments. Returns
+// false as soon as the block or any of its characters is not eligible.
+bool ParagraphImpl::collectFastPathSegmentsInBlock(const Block& block,
+                                                   const SkString& paragraphLocale,
+                                                   std::vector<FastPathSegment>& segments) {
+    const TextStyle& style = block.fStyle;
+    if (!isBlockStyleEligible(style, paragraphLocale)) {
+        return false;
+    }
+    // The custom font tag has the highest priority: it replaces the script
+    // tags of every non-emoji character of the block
+    bool useCustomFont = requestsCustomFont(
+        style.getFontFamilies(), fFontCollection->getDefaultFamilyNames());
+
+    auto text = this->text(block.fRange);
+    const char* ptr = text.begin();
+    const char* end = text.end();
+    FastPathScanState state;
+    state.fSegmentStart = block.fRange.start;
+
+    while (ptr < end) {
+        const char* charStart = ptr;
+        SkUnichar unicode = SkUTF::NextUTF8(&ptr, end);
+        FastPathCharClass charClass = classifyFastPathChar(unicode);
+        const size_t charTextOffset = static_cast<size_t>(charStart - text.begin());
+
+        // Hard line breaks are transparent to segmentation: they carry no
+        // glyph of their own and, like harfbuzz's control-codepoint handling,
+        // never start a new run. They stay in the current run, or - at the
+        // start of the text - join the next one.
+        if (charClass == FastPathCharClass::kLineBreak) {
+            recordFastPathLineBreak(charTextOffset, state);
+            continue;
+        }
+        if (charClass == FastPathCharClass::kUnsupported) {
+            return false;
+        }
+        if (useCustomFont && charClass != FastPathCharClass::kEmoji) {
+            charClass = FastPathCharClass::kCustom;
+        }
+        advanceFastPathSegment(block, charTextOffset, charClass, segments, state);
+    }
+
+    finishFastPathBlockSegments(block, state, segments);
+    return true;
+}
+
+// Checks every block for fast path eligibility and splits the text into segments
+// of consecutive characters with the same tag. Each segment is shaped into one
+// run by OneLineShaper::shapeFastPath. Returns false (with no usable output) as
+// soon as any block or character is not eligible for the fast path.
+bool ParagraphImpl::collectFastPathSegments(SkSpan<Block> blocks,
+                                            std::vector<FastPathSegment>& segments) {
+    const SkString paragraphLocale = this->paragraphStyle().getTextStyle().getLocale();
+    segments.reserve(segments.size() + blocks.size());
+    for (const Block& block : blocks) {
+        if (!collectFastPathSegmentsInBlock(block, paragraphLocale, segments)) {
+            return false;
+        }
+    }
+    return true;
+}
+#endif
 #endif
 
 }  // namespace textlayout

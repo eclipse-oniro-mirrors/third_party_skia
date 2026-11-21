@@ -33,8 +33,9 @@ public:
         const Run* visitorRun,
         size_t visitorPos,
         size_t visitorGlobalPos,
-        size_t trailSpaces,
-        size_t visitorSize
+        SkScalar trailSpacesWidth,
+        size_t visitorSize,
+        TextStyle textStyle
     );
 
     const RSFont& font() const override;
@@ -52,13 +53,15 @@ public:
     RSRect getImageBounds() const override;
     std::vector<RSPoint> getPositions(int64_t start, int64_t length) const override;
     void paint(ParagraphPainter* painter, SkScalar x, SkScalar y) override;
+    const TextStyle* GetTextStyle() const override;
 
     size_t getVisitorPos() const;
     size_t getVisitorSize() const;
 
 private:
-    float calculateTrailSpacesWidth() const;
     uint64_t calculateActualLength(int64_t start, int64_t length) const;
+    // Get cluster by glyph position through two-level index mapping
+    Cluster& getClusterByGlyphPos(size_t glyphPos) const;
     SkRect getAllGlyphRectInfo(SkSpan<const SkGlyphID>& runGlyphIdSpan, size_t startNotWhiteSpaceIndex,
         SkScalar startWhiteSpaceWidth, size_t endWhiteSpaceNum, SkScalar endAdvance) const;
     RSFont fFont;
@@ -71,8 +74,9 @@ private:
     const Run* fVisitorRun;
     size_t     fVisitorPos;
     size_t     fVisitorGlobalPos = 0;
-    size_t     fTrailSpaces = 0;
+    SkScalar   fTrailSpacesWidth = 0.0;
     size_t     fVisitorSize;
+    TextStyle fTextStyle;
 };
 }  // namespace textlayout
 }  // namespace skia

@@ -52,6 +52,7 @@ config("skia_wno") {
     if (enhanced_opt) {
       cflags += [ "-fwhole-program-vtables" ]
       if (skia_feature_enable_pgo && skia_feature_product != "default") {
+        inputs = [ "${skia_feature_pgo_path}/libskia_canvaskit.profdata" ]
         cflags += [
           "-fprofile-use=" +
               rebase_path("${skia_feature_pgo_path}/libskia_canvaskit.profdata",
@@ -88,6 +89,8 @@ config("skia_public") {
     "TODO_M133_SKIA",
     "SK_USE_LEGACY_BLUR_RASTER",
     "SK_OHOS_EXTENSION",
+    "SKIA_OHOS_SVG_PROTECTION",
+    "SK_ENABLE_IMAGE_DECODE_MEMORY_LIMIT"
   ]
   if (defined(skia_ohos_debug) && skia_ohos_debug) {
     defines += [ "SKIA_OHOS_DEBUG" ]
@@ -104,6 +107,9 @@ config("skia_public") {
       "SKIA_DFX_FOR_RECORD_VKIMAGE",
       "SKIA_OHOS_SINGLE_OWNER",
     ]
+  }
+  if (is_emulator) {
+    defines += [ "IS_OHOS_EMULATOR" ]
   }
   if (is_component_build) {
     defines += [ "SKIA_DLL" ]
@@ -167,6 +173,13 @@ config("skia_public") {
     } else {
       cflags_objcc += [ "-Wno-unguarded-availability" ]
     }
+  }
+
+  if (is_ios && is_arkui_x) {
+    defines += [
+      "VK_NO_PROTOTYPES=1",
+      "VK_USE_PLATFORM_IOS_MVK=1",
+    ]
   }
 
   if (is_win) {
@@ -254,6 +267,12 @@ config("skia_private") {
 config("skia_library") {
   # visibility = [ "./*" ]
   defines = [ "SKIA_IMPLEMENTATION=1" ]
+}
+
+config("skia_pac_ret") {
+  if (current_cpu == "arm64" && is_ohos) {
+    cflags = [ "-mbranch-protection=pac-ret+b-key" ]
+  }
 }
 
 skia_library_configs = [
@@ -519,10 +538,15 @@ optional("fontmgr_android") {
     ":typeface_freetype",
     ":typeface_proxy",
   ]
+  external_deps = []
   if (skia_feature_upgrade) {
-    deps += ["${skia_third_party_dir}/expat:expatm133"]
+    if (is_arkui_x) {
+      deps += [ "//third_party/expat:expat_static" ]
+    } else {
+      external_deps += [ "expat:expat" ]
+    }
   } else {
-    deps += ["${skia_third_party_dir}/expat"]
+    deps += [ "${skia_third_party_dir}/expat" ]
   }
   public_defines = [ "SK_FONTMGR_ANDROID_AVAILABLE" ]
   public = skia_ports_fontmgr_android_public
@@ -572,23 +596,30 @@ optional("fontmgr_symbol_load") {
   deps = [
     ":typeface_freetype",
   ]
-  if (skia_feature_upgrade) {
-    deps += ["${skia_third_party_dir}/expat:expatm133"]
-  } else {
-    deps += ["${skia_third_party_dir}/expat"]
-  }
+  external_deps = []
+
   if (is_arkui_x) {
     deps += [
       "//third_party/bounds_checking_function:libsec_static",
       "//third_party/jsoncpp:jsoncpp_static",
     ]
   } else {
-    external_deps = [ "jsoncpp:jsoncpp" ]
+    external_deps += [ "jsoncpp:jsoncpp" ]
     if (is_component_build) {
       external_deps += [ "bounds_checking_function:libsec_shared" ]
     } else {
       external_deps += [ "bounds_checking_function:libsec_static" ]
     }
+  }
+
+  if (skia_feature_upgrade) {
+    if (is_arkui_x) {
+      deps += [ "//third_party/expat:expat_static" ]
+    } else {
+      external_deps += [ "expat:expat" ]
+    }
+  } else {
+    deps += ["${skia_third_party_dir}/expat"]
   }
 
   deps += [
@@ -597,14 +628,18 @@ optional("fontmgr_symbol_load") {
     ":ohos_fontconfig_old.json",
   ]
   if (skia_feature_product == "wearable") {
-    deps += [ ":ohos_fontconfig_wearable.json" ]
+    if (skia_feature_cfp_enable) {
+      deps += [ ":ohos_fontconfig_wearable_lite.json" ]
+    } else {
+      deps += [ ":ohos_fontconfig_wearable.json" ]
+    }
   }
   public = [ "src/ports/skia_ohos/HmSymbolConfig_ohos.h" ]
   sources = [ "src/ports/skia_ohos/HmSymbolConfig_ohos.cpp" ]
 }
 
 group("fontmgr_factory") {
-  public_deps = [ skia_fontmgr_factory ]
+  deps = [ skia_fontmgr_factory ]
 }
 
 optional("fontmgr_custom") {
@@ -631,7 +666,7 @@ optional("fontmgr_custom_directory_factory") {
   enabled = skia_enable_fontmgr_custom_directory
   deps = [ ":fontmgr_custom_directory" ]
   sources = [ "src/ports/SkFontMgr_custom_directory_factory.cpp" ]
-  if (use_linux) {
+  if (use_linux_x64_arm64) {
     defines = [ "SK_BUILD_FONT_MGR_FOR_PREVIEW_LINUX" ]
   }
   if (is_arkui_x) {
@@ -881,6 +916,7 @@ optional("fontmgr_win") {
   ]
   public = skia_ports_windows_fonts_public
   sources = skia_ports_windows_fonts_sources
+  external_deps = []
   if (skia_dwritecore_sdk != "") {
     defines = [ "DWRITE_CORE" ]
     if (is_win && is_clang) {
@@ -910,11 +946,17 @@ optional("fontmgr_win") {
     deps = [
       ":fontmgr_symbol_load",
     ]
-    deps += ["${skia_third_party_dir}/expat:expatm133"]
+
     if (is_arkui_x) {
-      deps += [ "//third_party/jsoncpp:jsoncpp_static" ]
+      deps += [
+        "//third_party/jsoncpp:jsoncpp_static",
+        "//third_party/expat:expat_static"
+      ]
     } else {
-      external_deps = [ "jsoncpp:jsoncpp" ]
+      external_deps += [
+        "jsoncpp:jsoncpp",
+        "expat:expat"
+      ]
     }
   }
 }
@@ -942,6 +984,12 @@ if (use_oh_skia && !is_arkui_x) {
   ohos_prebuilt_etc("ohos_fontconfig_wearable.json") {
     source = "${skia_root_dir}/src/ports/skia_ohos/config/fontconfig_ohos_wearable.json"
     output = "fontconfig_ohos.json"
+    part_name = "skia"
+    subsystem_name = "thirdparty"
+  }
+
+  ohos_prebuilt_etc("ohos_fontconfig_wearable_lite.json") {
+    source = "${skia_root_dir}/src/ports/skia_ohos/config/wearable_lite/fontconfig_ohos.json"
     part_name = "skia"
     subsystem_name = "thirdparty"
   }
@@ -977,16 +1025,22 @@ if (use_oh_skia && !is_arkui_x) {
       ":fontmgr_symbol_load",
       ":typeface_freetype",
     ]
-    if (skia_feature_upgrade) {
-      deps += ["${skia_third_party_dir}/expat:expatm133"]
-    } else {
-      deps += ["${skia_third_party_dir}/expat"]
-    }
+
     external_deps = [ "jsoncpp:jsoncpp" ]
     if (is_component_build) {
       external_deps += [ "bounds_checking_function:libsec_shared" ]
     } else {
       external_deps += [ "bounds_checking_function:libsec_static" ]
+    }
+
+    if (skia_feature_upgrade) {
+      if (is_arkui_x) {
+        deps += [ "//third_party/expat:expat_static" ]
+      } else {
+        external_deps += [ "expat:expat" ]
+      }
+    } else {
+      deps += ["${skia_third_party_dir}/expat"]
     }
 
     deps += [
@@ -995,7 +1049,11 @@ if (use_oh_skia && !is_arkui_x) {
       ":ohos_fontconfig_old.json",
     ]
     if (skia_feature_product == "wearable") {
-      deps += [ ":ohos_fontconfig_wearable.json" ]
+      if (skia_feature_cfp_enable) {
+        deps += [ ":ohos_fontconfig_wearable_lite.json" ]
+      } else {
+        deps += [ ":ohos_fontconfig_wearable.json" ]
+      }
     }
 
     if (skia_feature_wuji_enable) {
@@ -1008,7 +1066,7 @@ if (use_oh_skia && !is_arkui_x) {
       defines = [ "SK_BUILD_FONT_MGR_FOR_PREVIEW_WIN" ]
     } else if (use_mac) {
       defines = [ "SK_BUILD_FONT_MGR_FOR_PREVIEW_MAC" ]
-    } else if (use_linux) {
+    } else if (use_linux_x64_arm64) {
       defines = [ "SK_BUILD_FONT_MGR_FOR_PREVIEW_LINUX" ]
     } else if (is_ohos) {
       external_deps += [ "init:libbegetutil" ]
@@ -1492,15 +1550,22 @@ optional("gpu_shared") {
     sources += skia_shared_vk_sources
     configs += [ ":use_skia_vulkan_headers" ]
     if (!is_arkui_x) {
-      external_deps += [ "vulkan-headers:vulkan_headers" ]
+      external_deps += [ "vulkan-headers:vulkan_headers",
+                         "hilog:libhilog" ]
     }
     if (skia_enable_vulkan_debug_layers) {
       public_defines += [ "SK_ENABLE_VK_LAYERS" ]
     }
     if (skia_use_vma) {
       sources += skia_vma_sources
-      deps += [ "${skia_third_party_dir}/vulkanmemoryallocator:vulkan_memoryallocator" ]
-      public_deps += [ "src/gpu/vk/vulkanmemoryallocator" ]
+      deps += [
+        "src/gpu/vk/vulkanmemoryallocator"
+      ]
+      if (!is_arkui_x) {
+        external_deps += [ "vma:vma" ]
+      } else {
+        deps += [ "//third_party/vma:vma_static" ]
+      }
     }
     if (skia_vk_enable_partialrender) {
       public_defines += [ "SK_VK_PARTIALRENDER" ]
@@ -1764,10 +1829,14 @@ optional("jpeg_decode") {
   public_defines = [ "SK_CODEC_DECODES_JPEG" ]
 
   deps = []
+  external_deps = []
   if (skia_use_system_lib) {
-    external_deps = [ "libjpeg-turbo:turbojpeg" ]
+    external_deps += [ "libjpeg-turbo:turbojpeg" ]
   } else {
     deps += [ "${skia_third_party_dir}/libjpeg-turbo:libjpegm133" ]
+  }
+  if (is_ohos) {
+    external_deps += [ "hilog:libhilog" ]
   }
   sources = [
     "src/codec/SkJpegCodec.cpp",
@@ -1899,11 +1968,7 @@ optional("pdf") {
     if (skia_feature_zlib != "") {
       external_deps += [ skia_feature_zlib ]
     } else {
-      if (skia_use_system_lib) {
-        external_deps += [ "zlib:libz" ]
-      } else {
-        deps += [ "${skia_third_party_dir}/zlib" ]
-      }
+      external_deps += [ "zlib:libz" ]
     }
   }
   if (is_ohos) {
@@ -1954,12 +2019,16 @@ optional("png_decode_libpng") {
     "SK_CODEC_DECODES_PNG_WITH_LIBPNG",
   ]
 
+  external_deps = []
   if (skia_use_system_lib) {
-    external_deps = [ "libpng:libpng" ]
+    external_deps += [ "libpng:libpng" ]
   } else if (build_ohos_sdk) {
-    external_deps = [ "libpng:libpng_static" ]
+    external_deps += [ "libpng:libpng_static" ]
   } else {
     deps = [ "${skia_third_party_dir}/libpng" ]
+  }
+  if (is_ohos) {
+    external_deps += [ "hilog:libhilog" ]
   }
   sources = [ "src/codec/SkIcoCodec.cpp" ] + skia_codec_png_base +
             skia_codec_libpng_srcs
@@ -1997,6 +2066,9 @@ optional("raw") {
   } else {
     deps += [ "${skia_third_party_dir}/libjpeg-turbo:libjpegm133" ]
   }
+  if (is_ohos && (target_cpu == "arm" || target_cpu == "arm64" || is_emulator)) {
+    defines = [ "SKIA_OHOS" ]
+  }
   # SkRawCodec catches any exceptions thrown by dng_sdk, insulating the rest of
   # Skia.
   configs = [ "gn/portable:add_exceptions" ]
@@ -2011,17 +2083,19 @@ optional("typeface_freetype") {
     enabled = skia_use_freetype
   }
 
+  deps = []
+  external_deps = []
   public_defines = [ "SK_TYPEFACE_FACTORY_FREETYPE" ]
   if (skia_use_system_lib || ((is_official_build || sanitize_skia != "MSAN") &&
         !is_fuchsia && !is_wasm)) {
-    external_deps = [ "freetype:freetype_static" ]
+    external_deps += [ "freetype:freetype_static" ]
   } else {
-    deps = [ "${skia_third_party_dir}/freetype2" ]
+    deps += [ "${skia_third_party_dir}/freetype2" ]
   }
-  if (defined(external_deps)) {
-    external_deps += [ "bounds_checking_function:libsec_shared" ]
+  if (is_arkui_x) {
+    deps += [ "//third_party/bounds_checking_function:libsec_static" ]
   } else {
-    external_deps = [ "bounds_checking_function:libsec_shared" ]
+    external_deps += [ "bounds_checking_function:libsec_shared" ]
   }
 
   sources = skia_ports_freetype_sources
@@ -2263,9 +2337,19 @@ optional("wuffs") {
 optional("xml") {
   enabled = skia_use_expat || skia_use_jpeg_gainmaps
   public_defines = [ "SK_XML" ]
+  external_deps = []
+  deps = []
+
+  if (is_ohos && !is_arkui_x) {
+    external_deps += [ "hilog:libhilog" ]
+  }
 
   if (skia_feature_upgrade) {
-    deps = ["${skia_third_party_dir}/expat:expatm133"]
+    if (is_arkui_x) {
+      deps += [ "//third_party/expat:expat_static" ]
+    } else {
+      external_deps += [ "expat:expat" ]
+    }
   } else {
     deps = ["${skia_third_party_dir}/expat"]
   }
@@ -2350,6 +2434,8 @@ skia_component("skia") {
     "modules/skcms",
   ]
 
+  external_deps = []
+
   public = skia_core_public
   public += skia_codec_public
   public += skia_utils_public
@@ -2430,7 +2516,11 @@ skia_component("skia") {
 
   if (is_android) {
     if (skia_feature_upgrade) {
-      deps += ["${skia_third_party_dir}/expat:expatm133"]
+      if (is_arkui_x) {
+        deps += [ "//third_party/expat:expat_static" ]
+      } else {
+        external_deps += [ "expat:expat" ]
+      }
     } else {
       deps += ["${skia_third_party_dir}/expat"]
     }
@@ -2941,7 +3031,11 @@ if (skia_enable_tools) {
       sources += [ "tools/gpu/vk/VkTestUtils.cpp" ]
       sources += [ "tools/gpu/vk/VkYcbcrSamplerHelper.h" ]
       sources += [ "tools/gpu/vk/VkYcbcrSamplerHelper.cpp" ]
-      deps += [ "${skia_third_party_dir}/vulkanmemoryallocator:vulkan_memoryallocator" ]
+      if (!is_arkui_x) {
+        external_deps += [ "vma:vma" ]
+      } else {
+        deps += [ "//third_party/vma:vma_static" ]
+      }
     }
     if (skia_use_metal) {
       sources += [ "tools/gpu/mtl/MtlTestContext.mm" ]
@@ -3034,18 +3128,24 @@ if (skia_enable_tools) {
       "tools/flags/CommonFlagsConfig.cpp",
       "tools/flags/CommonFlagsConfig.h",
     ]
-    deps = [ ":flags" ]
-    public_deps = [ ":gpu_tool_utils" ]
+    deps = [
+      ":flags",
+      ":gpu_tool_utils"
+    ]
   }
   test_lib("common_flags_gpu") {
     sources = [ "tools/flags/CommonFlagsGanesh.cpp" ]
-    deps = [ ":flags" ]
-    public_deps = [ ":gpu_tool_utils" ]
+    deps = [
+      ":flags",
+      ":gpu_tool_utils"
+    ]
   }
   test_lib("common_flags_graphite") {
     sources = [ "tools/flags/CommonFlagsGraphite.cpp" ]
-    deps = [ ":flags" ]
-    public_deps = [ ":gpu_tool_utils" ]
+    deps = [
+      ":flags",
+      ":gpu_tool_utils"
+    ]
   }
   test_lib("common_flags_images") {
     sources = [ "tools/flags/CommonFlagsImages.cpp" ]
@@ -3184,8 +3284,8 @@ if (skia_enable_tools) {
     if (skia_enable_svg) {
       deps += [ "modules/svg" ]
     }
-    deps += [ ":xml" ]
-    public_deps = [
+    deps += [
+      ":xml",
       ":gpu_tool_utils",
       "modules/jsonreader",
     ]
@@ -3248,7 +3348,7 @@ if (skia_enable_tools) {
       sources += [ "gm/fiddle.cpp" ]
       deps += [ ":skia.h" ]
     }
-    public_deps = [ ":gpu_tool_utils" ]
+    deps += [ ":gpu_tool_utils" ]
 
     if (skia_use_ffmpeg) {
       deps += [ "experimental/ffmpeg:video_decoder" ]
@@ -3270,8 +3370,6 @@ if (skia_enable_tools) {
       ":flags",
       ":skia",
       ":tool_utils",
-    ]
-    public_deps = [
       ":gpu_tool_utils",  # Test.h #includes headers from this target.
     ]
     if (is_ohos) {
@@ -3357,15 +3455,14 @@ if (skia_enable_tools) {
     } else {
       external_deps = []
     }
+    external_deps += [ "zlib:libz" ]
     if (skia_use_system_lib) {
       external_deps += [
         "libpng:libpng",
-        "zlib:libz",
       ]
     } else {
       deps += [
         "${skia_third_party_dir}/libpng",
-        "${skia_third_party_dir}/zlib",
       ]
     }
     if (gm_test_enable_font) {
@@ -4144,8 +4241,12 @@ if (skia_enable_tools) {
       deps = [
         ":load_dynamic_library",
         ":skia",
-        "${skia_third_party_dir}/vulkanmemoryallocator:vulkan_memoryallocator"
       ]
+      if (!is_arkui_x) {
+        external_deps += [ "vma:vma" ]
+      } else {
+        deps += [ "//third_party/vma:vma_static" ]
+      }
     }
   }
 

@@ -220,8 +220,14 @@ TextLine::TextLine(ParagraphImpl* owner,
     for (auto runIndex = start.runIndex(); runIndex <= end.runIndex(); ++runIndex) {
         auto& run = fOwner->run(runIndex);
         runLevels[runLevelsIndex++] = run.fBidiLevel;
-        fMaxRunMetrics.add(
-            InternalLineMetrics(run.correctAscent(), run.correctDescent(), run.fFontMetrics.fLeading));
+#ifdef ENABLE_TEXT_ENHANCE
+        fMaxRunMetrics.add(InternalLineMetrics(run.correctAscent() - run.borderWidth(),
+                                               run.correctDescent() + run.borderWidth(),
+                                               run.fFontMetrics.fLeading));
+#else
+        fMaxRunMetrics.add(InternalLineMetrics(
+                run.correctAscent(), run.correctDescent(), run.fFontMetrics.fLeading));
+#endif
         if (run.isPlaceholder()) {
             placeholdersInOriginalOrder.push_back(runIndex);
         }
@@ -248,6 +254,7 @@ TextLine::TextLine(ParagraphImpl* owner,
     fEllipsisIndex = EMPTY_INDEX;
     fHyphenIndex = EMPTY_INDEX;
     fLastClipRunLtr = false;
+    fLineIndex = fOwner->lines().size();
 #else
     for (auto cluster = &start; cluster <= &end; ++cluster) {
         if (!cluster->run().isPlaceholder()) {
@@ -418,8 +425,9 @@ void TextLine::paint(ParagraphPainter* painter, SkScalar x, SkScalar y) {
 }
 
 #ifdef ENABLE_TEXT_ENHANCE
-bool TextLine::hasBackgroundRect(const RoundRectAttr& attr) {
-    return attr.roundRectStyle.color != 0 && attr.rect.width() > 0;
+bool TextLine::hasBackgroundRect(const RoundRectAttr& attr) const {
+    bool hasBorder = attr.roundRectStyle.borderWidth > 0;
+    return (attr.roundRectStyle.color != 0 || hasBorder) && attr.rect.width() > 0;
 }
 
 void TextLine::computeRoundRect(int& index, int& preIndex, std::vector<Run*>& groupRuns, Run* run) {
@@ -503,23 +511,119 @@ void TextLine::prepareRoundRect() {
 }
 #endif
 
-void TextLine::ensureTextBlobCachePopulated() {
 #ifdef ENABLE_TEXT_ENHANCE
+bool TextLine::isSimpleTextBlobCase() const {
+    return fBlockRange.width() == 1 &&
+        fRunsInVisualOrder.size() == 1 &&
+        fEllipsis == nullptr &&
+        fHyphenRun == nullptr &&
+        fOwner->run(fRunsInVisualOrder[0]).placeholderStyle() == nullptr;
+}
+
+void TextLine::buildSimpleTextBlobCache() {
+    const auto& style = fOwner->block(fBlockRange.start).fStyle;
+    const auto& run = fOwner->run(fRunsInVisualOrder[0]);
+    auto clip = SkRect::MakeXYWH(0.0f, this->sizes().runTop(&run, this->fAscentStyle),
+        fAdvance.fX, run.calculateHeight(this->fAscentStyle, this->fDescentStyle));
+
+    auto& start = fOwner->cluster(fClusterRange.start);
+    auto& end = fOwner->cluster(fClusterRange.end - 1);
+    SkASSERT(start.runIndex() == end.runIndex());
+    GlyphRange glyphs;
+    if (run.leftToRight()) {
+        glyphs = GlyphRange(start.startPos(), end.isHardBreak() ? end.startPos() : end.endPos());
+    } else {
+        glyphs = GlyphRange(end.startPos(), start.isHardBreak() ? start.startPos() : start.endPos());
+    }
+    ClipContext context = {/*run=*/&run,
+                           /*pos=*/glyphs.start,
+                           /*size=*/glyphs.width(),
+                           /*fTextShift=*/-run.positionX(glyphs.start), // starting position
+                           /*clip=*/clip,                               // entire line
+                           /*fExcludedTrailingSpaces=*/0.0f,            // no need for that
+                           /*clippingNeeded=*/false};                   // no need for that
+    this->buildTextBlob(fTextExcludingSpaces, style, context);
+}
+
+void TextLine::buildComplexTextBlobCache() {
+    this->iterateThroughVisualRuns(EllipsisReadStrategy::READ_ELLIPSIS_WORD,
+        false,
+        [this](const Run* run,
+                SkScalar runOffsetInLine,
+                TextRange textRange,
+                SkScalar* runWidthInLine) {
+            if (run->placeholderStyle() != nullptr) {
+                *runWidthInLine = run->advance().fX;
+                return true;
+            }
+            *runWidthInLine = this->iterateThroughSingleRunByStyles(
+                TextAdjustment::GlyphCluster,
+                run,
+                runOffsetInLine,
+                textRange,
+                StyleType::kForeground,
+                [this](TextRange textRange, const TextStyle& style, const ClipContext& context) {
+                    this->buildTextBlob(textRange, style, context);
+                });
+            return true;
+        });
+}
+
+void TextLine::ensureTextBlobCachePopulated() {
     if (fTextBlobCachePopulated && fArcTextState == fIsArcText) {
         return;
     }
     fTextBlobCache.clear();
+    fTextStyleCache.clear();
+    fTextStyleCachePopulated = false;
+    if (isSimpleTextBlobCase()) {
+        if (fClusterRange.width() == 0) {
+            return;
+        }
+        buildSimpleTextBlobCache();
+    } else {
+        buildComplexTextBlobCache();
+    }
+    fTextBlobCachePopulated = true;
+    fArcTextState = fIsArcText;
+    pathParameters.recordPath = nullptr;
+}
+
+void TextLine::ensureTextStyleCachePopulated() {
+    if (fTextStyleCachePopulated) return;
+    fTextStyleCache.clear();
+
+    if (isSimpleTextBlobCase()) {
+        const auto& style = fOwner->block(fBlockRange.start).fStyle;
+        fTextStyleCache.push_back(style);
+    } else {
+        this->iterateThroughVisualRuns(EllipsisReadStrategy::READ_ELLIPSIS_WORD,
+            false,
+            [this](const Run* run, SkScalar runOffsetInLine,
+                   TextRange textRange, SkScalar* runWidthInLine) {
+                if (run->placeholderStyle() != nullptr) {
+                    *runWidthInLine = run->advance().fX;
+                    return true;
+                }
+                *runWidthInLine = this->iterateThroughSingleRunByStyles(
+                    TextAdjustment::GlyphCluster, run, runOffsetInLine,
+                    textRange, StyleType::kForeground,
+                    [this](TextRange tr, const TextStyle& style, const ClipContext& ctx) {
+                        fTextStyleCache.push_back(style);
+                    });
+                return true;
+            });
+    }
+    fTextStyleCachePopulated = true;
+}
 #else
+void TextLine::ensureTextBlobCachePopulated() {
     if (fTextBlobCachePopulated) {
         return;
     }
-#endif
     if (fBlockRange.width() == 1 &&
         fRunsInVisualOrder.size() == 1 &&
         fEllipsis == nullptr &&
-#ifdef ENABLE_TEXT_ENHANCE
-        fHyphenRun == nullptr &&
-#endif
         fOwner->run(fRunsInVisualOrder[0]).placeholderStyle() == nullptr) {
         if (fClusterRange.width() == 0) {
             return;
@@ -551,12 +655,7 @@ void TextLine::ensureTextBlobCachePopulated() {
                                /*clippingNeeded=*/false};                   // no need for that
         this->buildTextBlob(fTextExcludingSpaces, style, context);
     } else {
-#ifdef ENABLE_TEXT_ENHANCE
-        this->iterateThroughVisualRuns(EllipsisReadStrategy::READ_ELLIPSIS_WORD,
-                                       false,
-#else
         this->iterateThroughVisualRuns(false,
-#endif
            [this](const Run* run,
                   SkScalar runOffsetInLine,
                   TextRange textRange,
@@ -578,18 +677,53 @@ void TextLine::ensureTextBlobCachePopulated() {
            });
     }
     fTextBlobCachePopulated = true;
-#ifdef ENABLE_TEXT_ENHANCE
-    fArcTextState = fIsArcText;
-    pathParameters.recordPath = nullptr;
-#endif
 }
+#endif
 
 #ifdef ENABLE_TEXT_ENHANCE
+// Check if RTL punctuation hanging should apply
+// Only returns true when all conditions are met:
+// 1. Punctuation overflow feature is enabled
+// 2. Paragraph text direction is RTL
+// 3. delta < 0 (content overflows maxWidth)
+// 4. Actual content width exceeds maxWidth
+bool TextLine::isRTLPunctuationHanging(SkScalar delta, SkScalar maxWidth) {
+    if (!fOwner->paragraphStyle().getPunctuationOverflow() ||
+        fOwner->paragraphStyle().getTextDirection() != TextDirection::kRtl ||
+        delta >= 0 || this->width() <= maxWidth) {
+        return false;
+    }
+    if (fGhostClusterRange.empty()) {
+        TEXT_LOGW("Ghost cluster range is empty");
+        return false;
+    }
+    return true;
+}
+
+// Check whether the line ends with an RTL whitespace that must be excluded from the
+// right-aligned shift. Only returns true when the text alignment direction is RTL and the
+// last character of the line is an RTL whitespace.
+bool TextLine::hasRTLTrailingWhiteSpace() const {
+    if (fGhostClusterRange.width() <= 0 || fGhostClusterRange.end < 1) {
+        return false;
+    }
+    auto lastCluster = fOwner->clusters()[fGhostClusterRange.end - 1];
+    return fOwner->paragraphStyle().getTextDirection() == TextDirection::kRtl &&
+           lastCluster.isWhitespaceBreak() && !lastCluster.run().leftToRight();
+}
+
 void TextLine::format(TextAlign align, SkScalar maxWidth, EllipsisModal ellipsisModal) {
     SkScalar delta = maxWidth - this->widthWithEllipsisSpaces();
     if (fOwner->paragraphStyle().getTrailingSpaceOptimized()) {
         delta = maxWidth - this->width();
     }
+
+    // RTL punctuation hanging: shift by actual content overflow (width), not including ghost spaces
+    if (isRTLPunctuationHanging(delta, maxWidth)) {
+        fShift = maxWidth - this->width();
+        return;
+    }
+
     delta = (delta < 0) ? 0 : delta;
 #else
 void TextLine::format(TextAlign align, SkScalar maxWidth) {
@@ -608,40 +742,215 @@ void TextLine::format(TextAlign align, SkScalar maxWidth) {
         }
     } else if (align == TextAlign::kRight) {
 #ifdef ENABLE_TEXT_ENHANCE
-        auto lastCluster = fOwner->clusters()[fGhostClusterRange.end - 1];
-        bool isRTLWhiteSpace = lastCluster.isWhitespaceBreak() && !lastCluster.run().leftToRight();
-        // Only be entered when the text alignment direction is RTL and the last character is an RTL
-        // whitespace
-        if (fOwner->paragraphStyle().getTextDirection() == TextDirection::kRtl && isRTLWhiteSpace) {
+        if (hasRTLTrailingWhiteSpace()) {
             fShift = maxWidth - this->width();
-        } else {
-            fShift = delta;
+            return;
         }
-#else
-        fShift = delta;
 #endif
+        fShift = delta;
     } else if (align == TextAlign::kCenter) {
         fShift = delta / 2;
     }
 }
 
 #ifdef ENABLE_TEXT_ENHANCE
-SkScalar TextLine::autoSpacing() {
-    if (!fOwner->isAutoSpaceEnabled()) {
+// Walks the line's ghost clusters accumulating the auto spacing and border gaps
+// for the current cluster range; materializes the per-glyph shifts
+// (Run::fAutoSpacings) when apply is true. The walk only reads cluster
+// properties, so a dry run (apply == false) reproduces the total a previous
+// materialization added to the line metrics for the same range.
+SkScalar TextLine::accumulateAutoSpacing(bool apply) {
+    if (!fOwner->isAutoSpaceEnabled() && !fOwner->hasBorderClusters()) {
         return 0;
     }
     SkScalar spacing = 0.0;
-    auto prevCluster = fOwner->cluster(fGhostClusterRange.start);
-    for (auto clusterIndex = fGhostClusterRange.start + 1; clusterIndex < fGhostClusterRange.end; ++clusterIndex) {
-        auto prevSpacing = spacing;
+    const bool autoSpaceEnabled = fOwner->isAutoSpaceEnabled();
+    for (auto clusterIndex = fGhostClusterRange.start; clusterIndex < fGhostClusterRange.end;
+         ++clusterIndex) {
         auto& cluster = fOwner->cluster(clusterIndex);
-        spacing += cluster.needAutoSpacing() ? prevCluster.getFontSize() / AUTO_SPACING_WIDTH_RATIO : 0;
-        spacingCluster(&cluster, spacing, prevSpacing);
-        prevCluster = cluster;
+        auto prevSpacing = spacing;
+        if (clusterIndex > fGhostClusterRange.start && autoSpaceEnabled &&
+            cluster.needAutoSpacing()) {
+            // auto spacing stays BETWEEN clusters exactly as before
+            spacing += fOwner->cluster(clusterIndex - 1).getFontSize() / AUTO_SPACING_WIDTH_RATIO;
+        }
+        const Cluster* prev = (clusterIndex > fGhostClusterRange.start)
+                                      ? &fOwner->cluster(clusterIndex - 1)
+                                      : nullptr;
+        spacing += cluster.borderGapBefore(prev);
+        if (apply) {
+            spacingCluster(&cluster, spacing, prevSpacing);
+        }
     }
+    spacing += trailingBorderGap();
+    return spacing;
+}
+
+SkScalar TextLine::autoSpacing() {
+    SkScalar spacing = accumulateAutoSpacing(true);
     this->fWidthWithSpaces += spacing;
     this->fAdvance.fX += spacing;
     return spacing;
+}
+
+// Trailing border gap after the line's last non-space cluster: a box cut by the line
+// break needs w on its right too. Skipping trailing whitespace matches how the line
+// trims ghost spaces. When the first trailing space sits outside the box or opens a
+// different box, the autoSpacing walk already charged this box's exit width at that
+// space's transition (Cluster::borderGapBefore); adding it here as well would count
+// the same w twice and push the line advance past the box.
+SkScalar TextLine::trailingBorderGap() const {
+    auto lastVisible = fGhostClusterRange.end;
+    while (lastVisible > fGhostClusterRange.start &&
+           fOwner->cluster(lastVisible - 1).isWhitespaceBreak()) {
+        --lastVisible;
+    }
+    if (lastVisible == fGhostClusterRange.start) {
+        return 0.0f;
+    }
+    const auto& endCluster = fOwner->cluster(lastVisible - 1);
+    if (!endCluster.hasBorder()) {
+        return 0.0f;
+    }
+    if (lastVisible < fGhostClusterRange.end) {
+        const auto& firstTrailing = fOwner->cluster(lastVisible);
+        if (!firstTrailing.hasBorder() ||
+            firstTrailing.borderSegmentId() != endCluster.borderSegmentId()) {
+            return 0.0f;
+        }
+    }
+    return endCluster.borderWidth();
+}
+
+// Advance of the line's trailing ghost spaces whose text falls inside the range: the
+// part a border box's clip must not count when its style block reaches into the line's
+// trailing whitespace. Ghost spaces carry no shift of their own (border interiors
+// charge no gap and trailing spaces are never stretched), so the plain cluster widths
+// add up exactly; a hard break cluster is skipped because the clip machinery itself
+// never counts its advance (getRunClipContextByRange cuts at its startPos). RTL runs
+// mirror the line end at the left edge and are not trimmed.
+SkScalar TextLine::trailingGhostAdvanceInRange(TextRange range) const {
+    SkScalar advance = 0.0f;
+    for (auto clusterIndex = fClusterRange.end; clusterIndex < fGhostClusterRange.end;
+         ++clusterIndex) {
+        const auto& cluster = fOwner->cluster(clusterIndex);
+        if (cluster.textRange().start >= range.end) {
+            break;
+        }
+        advance += cluster.isHardBreak() ? 0.0f : cluster.width();
+    }
+    return advance;
+}
+
+// Border gap autoSpacing charged before the cluster containing textIndex. Gaps belong
+// outside the box, so style-block clips skip it at their left edge; only gaps inside
+// this line's ghost range were materialized.
+SkScalar TextLine::materializedBorderGapBefore(TextIndex textIndex) const {
+    auto clusterIndex = fOwner->clusterIndex(textIndex);
+    if (clusterIndex == EMPTY_INDEX || clusterIndex < fGhostClusterRange.start ||
+        clusterIndex >= fGhostClusterRange.end) {
+        return 0.0f;
+    }
+    const Cluster* prev = (clusterIndex > fGhostClusterRange.start)
+                                  ? &fOwner->cluster(clusterIndex - 1)
+                                  : nullptr;
+    return fOwner->cluster(clusterIndex).borderGapBefore(prev);
+}
+
+// Gap materialized (by autoSpacing) at the given cluster index of the original line, i.e. the
+// part not already carried by usingAutoSpaceWidth: with auto spacing enabled that correction
+// contains the border gap too (spacingCluster writes both into fAutoSpacings), so adding it
+// here would subtract the same gap twice.
+SkScalar TextLine::materializedClusterGapBefore(size_t clusterIndex) const {
+    if (fOwner->isAutoSpaceEnabled()) {
+        return 0.0f;
+    }
+    const Cluster& c = fOwner->cluster(clusterIndex);
+    const Cluster* prev = (clusterIndex > fClusterRange.start) ? &fOwner->cluster(clusterIndex - 1) : nullptr;
+    return c.borderGapBefore(prev);
+}
+
+// Border gap that follows the range's end on this line: the box's right border width
+// when the range ends at the box's right edge. The exit gap is charged to the cluster
+// after the range (fAutoSpacings) or to the line advance (trailingBorderGap), so width
+// computations that stop at the range's last cluster never see it; the caller extends
+// the rect's right edge by this value to cover the right border, mirroring the left
+// edge (positionX already excludes the range's entering gap). The extension applies
+// only when the query (clamped to this line) also ends at the box edge: when the query
+// continues past the box on the same line, the following content's rect starts at the
+// box's text edge (its own left edge spans the exit gap) and already covers the zone.
+SkScalar TextLine::borderGapAfterRange(TextRange range, TextIndex queryEnd) const {
+    if (range.empty()) {
+        return 0.0f;
+    }
+    auto lastIdx = fOwner->clusterIndex(range.end - 1);
+    if (lastIdx == EMPTY_INDEX || lastIdx < fGhostClusterRange.start ||
+        lastIdx >= fGhostClusterRange.end) {
+        return 0.0f;
+    }
+    const auto& endCluster = fOwner->cluster(lastIdx);
+    if (!endCluster.hasBorder()) {
+        return 0.0f;
+    }
+    // The line's trailing whitespace suffix never carries a box's right border further
+    // out (same skip rule as trailingBorderGap: the line trims ghost spaces).
+    auto lastVisibleEnd = fGhostClusterRange.end;
+    while (lastVisibleEnd > fGhostClusterRange.start &&
+           fOwner->cluster(lastVisibleEnd - 1).isWhitespaceBreak()) {
+        --lastVisibleEnd;
+    }
+    if (lastIdx + 1 < lastVisibleEnd) {
+        // Mid-line the box is a contiguous cluster segment, so the immediate next
+        // cluster decides whether the box continues past the range end (a same-segment
+        // cluster means the range stops inside the box, where no border is drawn).
+        const auto& next = fOwner->cluster(lastIdx + 1);
+        if (next.hasBorder() && next.borderSegmentId() == endCluster.borderSegmentId()) {
+            return 0.0f;
+        }
+    }
+    // The range ends at the box's right edge on this line (followed by other content,
+    // by the trailing whitespace, or by the line break of a box cut across lines). Skip
+    // the extension when the query keeps going on this line: the next run's rect then
+    // covers the border zone and extending here would only stop the boxes from merging.
+    if (std::min(queryEnd, this->textWithNewlines().end) > endCluster.textRange().end) {
+        return 0.0f;
+    }
+    return endCluster.borderWidth();
+}
+
+void TextLine::resetLineAutoSpacing(size_t resetStart) {
+    for (auto clusterIndex = resetStart; clusterIndex < fGhostClusterRange.end; ++clusterIndex) {
+        auto& cluster = fOwner->cluster(clusterIndex);
+        auto& run = cluster.run();
+        auto start = cluster.startPos();
+        auto end = cluster.endPos();
+        if (end == run.size()) {
+            ++end;
+        }
+        for (size_t pos = start; pos < end; ++pos) {
+            if (pos < static_cast<size_t>(run.fAutoSpacings.size())) {
+                run.fAutoSpacings[pos] = {0, 0};
+            }
+        }
+    }
+}
+
+// Re-derives the line's auto/border spacing after the line's cluster range
+// changed (orphan-char reflow moves clusters across the line break): the
+// per-glyph shifts materialized for the old range are stale - the line-start
+// entry gap now belongs to the new first cluster, and the trailing gap follows
+// the new last visible cluster. Removes the spacing total that the old range's
+// materialization had added to the line metrics (removedSpacing, captured with
+// a dry run before the range changed), clears the stale per-glyph shifts and
+// re-materializes them for the current range.
+void TextLine::rematerializeAutoSpacing(SkScalar removedSpacing) {
+    if (!fOwner->isAutoSpaceEnabled() && !fOwner->hasBorderClusters()) {
+        return;
+    }
+    fWidthWithSpaces -= removedSpacing;
+    fAdvance.fX -= removedSpacing;
+    resetLineAutoSpacing(fGhostClusterRange.start);
+    autoSpacing();
 }
 #endif
 
@@ -682,16 +991,7 @@ SkRect TextLine::extendHeight(const ClipContext& context) const {
 }
 
 #ifdef ENABLE_TEXT_ENHANCE
-void TextLine::buildTextBlob(TextRange textRange,
-                             const TextStyle& style,
-                             const ClipContext& context) {
-    if (context.run->placeholderStyle() != nullptr) {
-        return;
-    }
-
-    fTextBlobCache.emplace_back();
-    TextBlobRecord& record = fTextBlobCache.back();
-
+void TextLine::initRecordFields(TextBlobRecord& record, const TextStyle& style, const ClipContext& context) {
     if (style.hasForeground()) {
         record.fPaint = style.getForegroundPaintOrID();
     } else {
@@ -700,15 +1000,9 @@ void TextLine::buildTextBlob(TextRange textRange,
     record.fVisitor_Run = context.run;
     record.fVisitor_Pos = context.pos;
     record.fVisitor_Size = context.size;
+}
 
-    RSTextBlobBuilder builder;
-    if (pathParameters.recordPath) {
-        context.run->copyTo(builder, pathParameters.recordPath, pathParameters.hOffset, pathParameters.vOffset,
-            context.fTextShift, SkToU32(context.pos), context.size);
-    } else {
-        context.run->copyTo(builder, SkToU32(context.pos), context.size);
-    }
-    // when letterspacing < 0, it causes the font is cliped. so the record fClippingNeeded is set false
+void TextLine::fillRecordGeometry(TextBlobRecord& record, const TextStyle& style, const ClipContext& context) {
     if (context.clippingNeeded) {
         record.fClipRect = extendHeight(context).makeOffset(this->offset());
     } else {
@@ -719,6 +1013,85 @@ void TextLine::buildTextBlob(TextRange textRange,
     if (fOwner->getParagraphStyle().getVerticalAlignment() != TextVerticalAlign::BASELINE) {
         correctedBaseline = SkScalarFloorToScalar(this->baseline() + context.run->getRunTotalShift() + 0.5);
     }
+    record.fOffset = SkPoint::Make(this->offset().fX + context.fTextShift,
+        this->offset().fY + correctedBaseline - (context.run ? context.run->fCompressionBaselineShift : 0));
+}
+
+void TextLine::logZeroBoundsDiagnostic(const TextRange& textRange, const ClipContext& context,
+    const std::shared_ptr<RSTextBlob>& blob) {
+    auto bounds = blob->Bounds();
+    bool boundsZero = bounds != nullptr && bounds->IsEmpty();
+    if (!boundsZero || textRange.width() <= 0 || textRange.start >= fOwner->getText().size() ||
+        fOwner->codeUnitHasProperty(textRange.start, SkUnicode::kPartOfWhiteSpaceBreak)) {
+        return;
+    }
+
+    const char* text = fOwner->getText().c_str();
+    const char* end = text + fOwner->getText().size();
+    const char* ptr = text;
+    SkUnichar unicode = SkUTF::NextUTF8(&ptr, end);
+    if (ptr != end) {
+        return;
+    }
+
+    if (fOwner->codeUnitHasProperty(textRange.start, SkUnicode::kControl) ||
+        fOwner->codeUnitHasProperty(textRange.start, SkUnicode::kCombine)) {
+        TEXT_LOGI_LIMIT3_HOUR("buildTextBlob: zero bounds for control/combine char, unicode=U+%{public}04X", unicode);
+        return;
+    }
+
+    auto* run = context.run;
+    auto tf = run->font().GetTypeface();
+    auto positions = run->positions();
+    auto glyphs = run->glyphs();
+    SkScalar advanceX = run->fAdvanceX();
+
+    std::string charStr(text, ptr - text);
+
+    TEXT_LOGW_LIMIT3_HOUR("buildTextBlob: bounds all zero, unicode=U+%{public}04X char=[%{public}s] "
+        "family=%{public}s fontSize=%{public}.2f runSize=%{public}zu "
+        "pos[0]=(%{public}.2f,%{public}.2f) posEnd=(%{public}.2f,%{public}.2f) "
+        "advanceX=%{public}.2f glyphID=%{public}u "
+        "bounds=(%{public}.2f,%{public}.2f,%{public}.2f,%{public}.2f)",
+        unicode, charStr.c_str(),
+        tf ? tf->GetFamilyName().c_str() : "null", run->font().GetSize(), run->size(),
+        positions[0].fX, positions[0].fY, positions[run->size()].fX, positions[run->size()].fY,
+        advanceX, glyphs[0],
+        bounds->GetLeft(), bounds->GetTop(), bounds->GetRight(), bounds->GetBottom());
+}
+
+void TextLine::detectAndSetEmoji(TextBlobRecord& record) {
+    if (record.fBlob == nullptr || record.fVisitor_Run == nullptr) {
+        return;
+    }
+    RSFont font = record.fVisitor_Run->font();
+    if (font.GetTypeface() != nullptr &&
+        (font.GetTypeface()->GetFamilyName().find("Emoji") != std::string::npos ||
+        font.GetTypeface()->GetFamilyName().find("emoji") != std::string::npos)) {
+            record.fBlob->SetEmoji(true);
+    }
+}
+
+void TextLine::buildTextBlob(TextRange textRange, const TextStyle& style, const ClipContext& context) {
+    if (context.run->placeholderStyle() != nullptr) {
+        return;
+    }
+
+    fTextBlobCache.emplace_back();
+    TextBlobRecord& record = fTextBlobCache.back();
+
+    initRecordFields(record, style, context);
+
+    RSTextBlobBuilder builder;
+    if (pathParameters.recordPath) {
+        context.run->copyTo(builder, pathParameters.recordPath, pathParameters.hOffset, pathParameters.vOffset,
+            context.fTextShift, SkToU32(context.pos), context.size);
+    } else {
+        context.run->copyTo(builder, SkToU32(context.pos), context.size);
+    }
+
+    fillRecordGeometry(record, style, context);
+
     record.fBlob = builder.Make();
     if (record.fBlob != nullptr) {
         auto bounds = record.fBlob->Bounds();
@@ -726,20 +1099,10 @@ void TextLine::buildTextBlob(TextRange textRange,
             record.fBounds.joinPossiblyEmptyRect(SkRect::MakeLTRB(
                 bounds->left_, bounds->top_, bounds->right_, bounds->bottom_));
         }
+        logZeroBoundsDiagnostic(textRange, context, record.fBlob);
     }
 
-    record.fOffset = SkPoint::Make(this->offset().fX + context.fTextShift,
-        this->offset().fY + correctedBaseline - (context.run ? context.run->fCompressionBaselineShift : 0));
-
-    RSFont font;
-    if (record.fBlob != nullptr && record.fVisitor_Run != nullptr) {
-        font = record.fVisitor_Run->font();
-        if (font.GetTypeface() != nullptr &&
-            (font.GetTypeface()->GetFamilyName().find("Emoji") != std::string::npos ||
-            font.GetTypeface()->GetFamilyName().find("emoji") != std::string::npos)) {
-                record.fBlob->SetEmoji(true);
-        }
-    }
+    detectAndSetEmoji(record);
 }
 #else
 void TextLine::buildTextBlob(TextRange textRange,
@@ -819,34 +1182,133 @@ void TextLine::paintBackground(ParagraphPainter* painter,
 
 #ifdef ENABLE_TEXT_ENHANCE
 void TextLine::paintRoundRect(ParagraphPainter* painter, SkScalar x, SkScalar y) const {
-    for (const RoundRectAttr& attr : fRoundRectAttrs) {
-        if (attr.roundRectStyle.color == 0) {
-            continue;
+    // One background box follows one textStyle. With a border set, consecutive attrs sharing the
+    // same styleId and the same RectStyle are merged into one complete rounded rect on this
+    // line; without a border each attr keeps its original per-run rect with the corner roles
+    // from computeRoundRect. A style whose text wraps onto another line is painted as a new
+    // independent rect by that line's painting pass.
+    int attrCount = static_cast<int>(fRoundRectAttrs.size());
+    int startIndex = 0;
+    while (startIndex < attrCount) {
+        if (hasBackgroundRect(fRoundRectAttrs[startIndex])) {
+            startIndex = paintRoundRectGroup(startIndex, painter, x, y);
+        } else {
+            ++startIndex;
         }
-        const Run* run = attr.run;
-
-        SkScalar ltRadius = 0.0f;
-        SkScalar rtRadius = 0.0f;
-        SkScalar rbRadius = 0.0f;
-        SkScalar lbRadius = 0.0f;
-        RoundRectType rType = attr.fRoundRectType;
-        if (rType == RoundRectType::ALL || rType == RoundRectType::LEFT_ONLY) {
-            ltRadius = std::fmin(attr.roundRectStyle.leftTopRadius, run->getMaxRoundRectRadius());
-            lbRadius = std::fmin(attr.roundRectStyle.leftBottomRadius, run->getMaxRoundRectRadius());
-        }
-        if (rType == RoundRectType::ALL || rType == RoundRectType::RIGHT_ONLY) {
-            rtRadius = std::fmin(attr.roundRectStyle.rightTopRadius, run->getMaxRoundRectRadius());
-            rbRadius = std::fmin(attr.roundRectStyle.rightBottomRadius, run->getMaxRoundRectRadius());
-        }
-        const SkVector radii[4] = {
-            {ltRadius, ltRadius}, {rtRadius, rtRadius}, {rbRadius, rbRadius}, {lbRadius, lbRadius}};
-        SkRect skRect(
-            SkRect::MakeLTRB(attr.rect.left(), run->getTopInGroup(), attr.rect.right(), run->getBottomInGroup()));
-        SkRRect skRRect;
-        skRRect.setRectRadii(skRect, radii);
-        skRRect.offset(x + this->offset().x(), y + this->offset().y());
-        painter->drawRRect(skRRect, attr.roundRectStyle.color);
     }
+}
+
+// Paints the merged background box for the group starting at startIndex and returns the
+// index of the first attr that is not part of this group.
+int TextLine::paintRoundRectGroup(int startIndex,
+                                  ParagraphPainter* painter,
+                                  SkScalar x,
+                                  SkScalar y) const {
+    const RoundRectAttr& startAttr = fRoundRectAttrs[startIndex];
+    const RectStyle& rectStyle = startAttr.roundRectStyle;
+    bool hasBorder = rectStyle.borderWidth > 0;
+
+    // Horizontal span of the box: the union of the group clips, but the group only extends
+    // beyond the first attr when a border is set (no border keeps one rect per run). The
+    // vertical span always comes from the run's TopInGroup/BottomInGroup so the box keeps a
+    // uniform height across all runs.
+    SkScalar left = startAttr.rect.left();
+    SkScalar right = startAttr.rect.right();
+    SkScalar top = startAttr.rect.top();
+    SkScalar bottom = startAttr.rect.bottom();
+    int endIndex = startIndex;
+    if (hasBorder) {
+        int attrCount = static_cast<int>(fRoundRectAttrs.size());
+        while (endIndex + 1 < attrCount && hasBackgroundRect(fRoundRectAttrs[endIndex + 1]) &&
+               fRoundRectAttrs[endIndex + 1].styleId == startAttr.styleId &&
+               fRoundRectAttrs[endIndex + 1].roundRectStyle == startAttr.roundRectStyle) {
+            const RoundRectAttr& attr = fRoundRectAttrs[++endIndex];
+            left = std::fmin(left, attr.rect.left());
+            right = std::fmax(right, attr.rect.right());
+            top = std::fmin(top, attr.rect.top());
+            bottom = std::fmax(bottom, attr.rect.bottom());
+        }
+    }
+    SkRRect skRRect = computeGroupRoundRect(startAttr, hasBorder, left, right);
+    skRRect.offset(x + this->offset().x(), y + this->offset().y());
+    if (hasBorder) {
+        // The background keeps the line-height box; the border hugs the text box. The fill
+        // of the border call is fully transparent so the painter draws the stroke only,
+        // and no painter implementation has to change.
+        if (rectStyle.color != 0) {
+            painter->drawRRect(skRRect, rectStyle.color);
+        }
+        SkRRect borderRRect = computeTextTightRoundRect(startAttr, left, right, top, bottom);
+        borderRRect.offset(x + this->offset().x(), y + this->offset().y());
+        painter->drawRRectWithBorder(borderRRect, SK_ColorTRANSPARENT,
+                                     rectStyle.borderColor, rectStyle.borderWidth);
+    } else {
+        painter->drawRRect(skRRect, rectStyle.color);
+    }
+    return endIndex + 1;
+}
+
+// Builds the rounded rect for the group span [left, right]; with a border every corner is
+// rounded, otherwise only the corners assigned by computeRoundRect are.
+SkRRect TextLine::computeGroupRoundRect(const RoundRectAttr& startAttr,
+                                        bool hasBorder,
+                                        SkScalar left,
+                                        SkScalar right) const {
+    const Run* run = startAttr.run;
+    const RectStyle& rectStyle = startAttr.roundRectStyle;
+    bool roundLt = false, roundRt = false, roundRb = false, roundLb = false;
+    SkScalar maxRadius = 0.0f;
+    if (hasBorder) {
+        // Every radius is clamped into [0, half of the smaller side] so the complete box
+        // stays valid.
+        maxRadius = std::fmax(
+                std::fmin(right - left, run->getBottomInGroup() - run->getTopInGroup()) / 2, 0.0f);
+        roundLt = roundRt = roundRb = roundLb = true;
+    } else {
+        maxRadius = run->getMaxRoundRectRadius();
+        RoundRectType rType = startAttr.fRoundRectType;
+        roundLt = roundLb = (rType == RoundRectType::ALL || rType == RoundRectType::LEFT_ONLY);
+        roundRt = roundRb = (rType == RoundRectType::ALL || rType == RoundRectType::RIGHT_ONLY);
+    }
+    auto cornerRadius = [maxRadius](SkScalar radius, bool round) -> SkScalar {
+        return round ? std::fmax(std::fmin(radius, maxRadius), 0.0f) : 0.0f;
+    };
+    SkScalar ltRadius = cornerRadius(rectStyle.leftTopRadius, roundLt);
+    SkScalar rtRadius = cornerRadius(rectStyle.rightTopRadius, roundRt);
+    SkScalar rbRadius = cornerRadius(rectStyle.rightBottomRadius, roundRb);
+    SkScalar lbRadius = cornerRadius(rectStyle.leftBottomRadius, roundLb);
+    const SkVector radii[4] = {
+            {ltRadius, ltRadius}, {rtRadius, rtRadius}, {rbRadius, rbRadius}, {lbRadius, lbRadius}};
+    SkRect skRect(SkRect::MakeLTRB(left, run->getTopInGroup(), right, run->getBottomInGroup()));
+    SkRRect skRRect;
+    skRRect.setRectRadii(skRect, radii);
+    return skRRect;
+}
+
+// Builds the rounded rect that hugs the group's text: the same [left, right] span as the
+// background box but the vertical span of the text itself, so the border stroke follows the
+// glyphs instead of the line height. Every radius is clamped into [0, half of the smaller
+// side] so the complete box stays valid.
+SkRRect TextLine::computeTextTightRoundRect(const RoundRectAttr& startAttr,
+                                            SkScalar left,
+                                            SkScalar right,
+                                            SkScalar top,
+                                            SkScalar bottom) const {
+    const RectStyle& rectStyle = startAttr.roundRectStyle;
+    SkScalar maxRadius = std::fmax(std::fmin(right - left, bottom - top) / 2, 0.0f);
+    auto cornerRadius = [maxRadius](SkScalar radius) -> SkScalar {
+        return std::fmax(std::fmin(radius, maxRadius), 0.0f);
+    };
+    SkScalar ltRadius = cornerRadius(rectStyle.leftTopRadius);
+    SkScalar rtRadius = cornerRadius(rectStyle.rightTopRadius);
+    SkScalar rbRadius = cornerRadius(rectStyle.rightBottomRadius);
+    SkScalar lbRadius = cornerRadius(rectStyle.leftBottomRadius);
+    const SkVector radii[4] = {
+            {ltRadius, ltRadius}, {rtRadius, rtRadius}, {rbRadius, rbRadius}, {lbRadius, lbRadius}};
+    SkRect skRect(SkRect::MakeLTRB(left, top, right, bottom));
+    SkRRect skRRect;
+    skRRect.setRectRadii(skRect, radii);
+    return skRRect;
 }
 #endif
 
@@ -1159,67 +1621,37 @@ void TextLine::createTailEllipsis(SkScalar maxWidth, const SkString& ellipsis, b
     // Replace some clusters with the ellipsis
     // Go through the clusters in the reverse logical order
     // taking off cluster by cluster until the ellipsis fits
-    SkScalar width = fAdvance.fX;
-    RunIndex lastRun = EMPTY_RUN;
-    std::unique_ptr<Run> ellipsisRun;
-    int wordCount = 0;
-    bool inWord = false;
+    TailEllipsisContext ctx;
+    ctx.maxWidth = maxWidth;
+    ctx.wordBreakType = wordBreakType;
+    ctx.width = fAdvance.fX;
+    const SkScalar oldTrailingGap = trailingBorderGap();
 
-    countWord(wordCount, inWord);
+    countWord(ctx.wordCount, ctx.inWord);
 
     if (fClusterRange.width() == 0 && fGhostClusterRange.width() > 0) {
         // Only be entered when line is empty.
-        handleTailEllipsisInEmptyLine(ellipsisRun, ellipsis, width);
+        handleTailEllipsisInEmptyLine(ctx.ellipsisRun, ellipsis, ctx.width);
         return;
     }
 
-    bool iterForWord = false;
     for (auto clusterIndex = fClusterRange.end; clusterIndex > fClusterRange.start; --clusterIndex) {
         Cluster& cluster = fOwner->cluster(clusterIndex - 1);
         // The style of the ellipsis follows that of the first omitted cluster.
         Cluster& ellipsisStyleCluster = fOwner->cluster(clusterIndex);
-        // Shape the ellipsis if the run has changed
-        if (lastRun != ellipsisStyleCluster.runIndex()) {
-            ellipsisRun = this->shapeEllipsis(ellipsis, &ellipsisStyleCluster);
-            // We may need to continue
-            lastRun = ellipsisStyleCluster.runIndex();
+        tailEllipsisShapeRun(cluster, ellipsisStyleCluster, ctx, ellipsis);
+        tailEllipsisUpdateWordState(cluster, ctx);
+        if (adjustTailEllipsisWidth(cluster, clusterIndex, ctx)) {
+            continue;
         }
 
-        // fall back: if ellipsisRun is nullptr, it indecates that fClusterRange end has already gone out of bounds,
-        // rather than the first cluster being omitted.
-        if (ellipsisRun == nullptr && lastRun != cluster.runIndex()) {
-            ellipsisRun = this->shapeEllipsis(ellipsis, &cluster);
-            lastRun = cluster.runIndex();
-        }
-
-        if (!cluster.isWordBreak()) {
-            inWord = true;
-        } else if (inWord) {
-            --wordCount;
-            inWord = false;
-        }
-        // See if it fits
-        if (ellipsisRun != nullptr && width + ellipsisRun->advance().fX > maxWidth) {
-            if (!cluster.isHardBreak()) {
-                width -= usingAutoSpaceWidth(&cluster);
-            }
-            // Continue if the ellipsis does not fit
-            iterForWord = (wordCount != 1 && wordBreakType != WordBreakType::BREAK_ALL && !cluster.isWordBreak());
-            if (std::floor(width) > 0) {
-                continue;
-            }
-        }
-
-        if (iterForWord && !cluster.isWordBreak()) {
-            width -= usingAutoSpaceWidth(&cluster);
-            if (std::floor(width) > 0) {
-                continue;
-            }
-        }
+        // Swap the old trailing gap for the new line end's own trailing gap: the removed
+        // clusters took theirs off, the surviving last cluster still needs room for its box.
+        ctx.width = ctx.width - oldTrailingGap + (cluster.hasBorder() ? cluster.borderWidth() : 0.0f);
 
         // Update the ellipsis attributes and line attributes.
-        tailEllipsisUpdateEllipsis(cluster, ellipsisRun, ellipsis, width);
-        tailEllipsisUpdateLine(cluster, width, clusterIndex);
+        tailEllipsisUpdateEllipsis(cluster, ctx.ellipsisRun, ellipsis, ctx.width);
+        tailEllipsisUpdateLine(cluster, ctx.width, clusterIndex);
         // Update the ellipsis info for the paragraph that has been split runs.
         if (fEllipsis && fOwner->getParagraphStyle().getVerticalAlignment() != TextVerticalAlign::BASELINE) {
             fOwner->setEllipsisRunIndexOffset(cluster.runIndex() - fEllipsisIndex);
@@ -1228,7 +1660,7 @@ void TextLine::createTailEllipsis(SkScalar maxWidth, const SkString& ellipsis, b
         break;
     }
 
-    fWidthWithSpaces = width;
+    fWidthWithSpaces = ctx.width;
 
     ellipsisNotFitProcess(EllipsisModal::TAIL);
 }
@@ -1284,6 +1716,80 @@ void TextLine::tailEllipsisUpdateLine(Cluster& cluster, SkScalar width, size_t c
     }
 }
 
+void TextLine::tailEllipsisShapeRun(Cluster& cluster, Cluster& ellipsisStyleCluster,
+    TailEllipsisContext& ctx, const SkString& ellipsis)
+{
+    // Shape the ellipsis if the run has changed
+    if (ctx.lastRun != ellipsisStyleCluster.runIndex()) {
+        ctx.ellipsisRun = this->shapeEllipsis(ellipsis, &ellipsisStyleCluster);
+        // We may need to continue
+        ctx.lastRun = ellipsisStyleCluster.runIndex();
+    }
+
+    // fall back: if ellipsisRun is nullptr, it indecates that fClusterRange end has already gone out of bounds,
+    // rather than the first cluster being omitted.
+    if (ctx.ellipsisRun == nullptr && ctx.lastRun != cluster.runIndex()) {
+        ctx.ellipsisRun = this->shapeEllipsis(ellipsis, &cluster);
+        ctx.lastRun = cluster.runIndex();
+    }
+}
+
+void TextLine::tailEllipsisUpdateWordState(Cluster& cluster, TailEllipsisContext& ctx)
+{
+    if (!cluster.isWordBreak()) {
+        ctx.inWord = true;
+    } else if (ctx.inWord) {
+        --ctx.wordCount;
+        ctx.inWord = false;
+    }
+}
+
+// Adjust width when the ellipsis does not fit, returns true to continue to next cluster.
+bool TextLine::adjustTailEllipsisWidth(Cluster& cluster, size_t clusterIndex, TailEllipsisContext& ctx)
+{
+    // See if it fits
+    if (ctx.ellipsisRun != nullptr && ctx.width + ctx.ellipsisRun->advance().fX > ctx.maxWidth) {
+        if (!cluster.isHardBreak()) {
+            ctx.width -= usingAutoSpaceWidth(&cluster) + materializedClusterGapBefore(clusterIndex - 1);
+        }
+        // Continue if the ellipsis does not fit
+        ctx.iterForWord = (ctx.wordCount != 1 && ctx.wordBreakType != WordBreakType::BREAK_ALL &&
+                           !cluster.isWordBreak());
+        if (std::floor(ctx.width) > 0) {
+            return true;
+        }
+    }
+
+    if (ctx.iterForWord && !cluster.isWordBreak()) {
+        ctx.width -= usingAutoSpaceWidth(&cluster) + materializedClusterGapBefore(clusterIndex - 1);
+        if (std::floor(ctx.width) > 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool TextLine::adjustHeadEllipsisWidth(Cluster& cluster, SkScalar& width, ClusterIndex clusterIndex,
+                                        EllipsisModal ellipsisMode) const
+{
+    // Adjust width when ellipsis doesn't fit, returns true to continue to next cluster.
+    width -= usingAutoSpaceWidth(&cluster);
+
+    if (std::floor(width) > 0) {
+        // Last cluster with MULTILINE_HEAD mode: restore width to avoid truncating.
+        if (clusterIndex == fGhostClusterRange.end - 1 && ellipsisMode == EllipsisModal::MULTILINE_HEAD) {
+            width += usingAutoSpaceWidth(&cluster);
+        }
+        return true;
+    }
+
+    // Width too small: restore for MULTILINE_HEAD mode to allow fallback.
+    if (ellipsisMode == EllipsisModal::MULTILINE_HEAD) {
+        width += usingAutoSpaceWidth(&cluster);
+    }
+    return false;
+}
+
 void TextLine::createHeadEllipsis(SkScalar maxWidth, const SkString& ellipsis, EllipsisModal ellipsisMode)
 {
     if (fAdvance.fX <= maxWidth) {
@@ -1298,24 +1804,26 @@ void TextLine::createHeadEllipsis(SkScalar maxWidth, const SkString& ellipsis, E
 
     for (auto clusterIndex = fGhostClusterRange.start; clusterIndex < fGhostClusterRange.end; ++clusterIndex) {
         Cluster& cluster = fOwner->cluster(clusterIndex);
-        // See if it fits
+
+        // Check if ellipsis fits within max width
         if (ellipsisRun && width + ellipsisRun->advance().fX > maxWidth) {
-            width -= usingAutoSpaceWidth(&cluster);
-            // Continue if the ellipsis does not fit
-            if (std::floor(width) > 0) {
-                if (clusterIndex == fGhostClusterRange.end - 1 && ellipsisMode == EllipsisModal::MULTILINE_HEAD) {
-                    width += usingAutoSpaceWidth(&cluster);
-                }
+            bool shouldContinue = adjustHeadEllipsisWidth(cluster, width, clusterIndex, ellipsisMode);
+            if (shouldContinue) {
                 continue;
-            }
-            // Fall back when width is very small, only one cluster with ellipsis in line.
-            if (ellipsisMode == EllipsisModal::MULTILINE_HEAD) {
-                width += usingAutoSpaceWidth(&cluster);
             }
         }
 
-        // Update the ellipsis attributes and line attributes.
+        // Found fitting position: update ellipsis and line attributes
         headEllipsisUpdateLine(ellipsisRun, width, clusterIndex, ellipsisMode);
+        if (fEllipsis && fOwner->getParagraphStyle().getVerticalAlignment() != TextVerticalAlign::BASELINE) {
+            size_t runIndexOffset = cluster.runIndex() - fEllipsisIndex;
+            // In case the ellipsis is boundary of the run's last cluster.
+            if (cluster.textRange().end == getTextRangeReplacedByEllipsis().end) {
+                runIndexOffset++;
+            }
+            fOwner->setEllipsisRunIndexOffset(runIndexOffset);
+            fOwner->setIsEllipsisReplaceFitCluster(cluster.textRange().end == getTextRangeReplacedByEllipsis().end);
+        }
         break;
     }
 
@@ -1482,10 +1990,30 @@ void TextLine::createEllipsis(SkScalar maxWidth, const SkString& ellipsis, bool)
     }
 }
 
+#ifdef ENABLE_TEXT_ENHANCE
+template <typename ShapedCallback>
+static std::unique_ptr<Run> tryShapeWithSpecifiedTypefaces(const TextStyle& textStyle, ShapedCallback shaped) {
+    if (textStyle.getFontTypefaces().empty()) {
+        return nullptr;
+    }
+
+    const auto& fontTypefaces = textStyle.getFontTypefaces();
+    for (const auto& typeface : fontTypefaces) {
+        auto run = shaped(typeface, false);
+        if (run->isResolved()) {
+            return run;
+        }
+    }
+    return nullptr;
+}
+#endif
+
 std::unique_ptr<Run> TextLine::shapeEllipsis(const SkString& ellipsis, const Cluster* cluster) {
 #ifdef ENABLE_TEXT_ENHANCE
     fEllipsisString = ellipsis;
-    return shapeString(ellipsis, cluster);
+    std::unique_ptr<Run> run = shapeString(ellipsis, cluster);
+    run->fEllipsis = true;
+    return run;
 }
 
 std::unique_ptr<Run> TextLine::shapeString(const SkString& str, const Cluster* cluster) {
@@ -1519,8 +2047,10 @@ std::unique_ptr<Run> TextLine::shapeString(const SkString& str, const Cluster* c
             fRun->fAdvance.fX = info.fAdvance.fX;
             fRun->fAdvance.fY = fRun->advance().fY;
             fRun->fPlaceholderIndex = std::numeric_limits<size_t>::max();
+#ifndef ENABLE_TEXT_ENHANCE
             // this may not be fully accurate, but limiting the changes to the text line
             fRun->fEllipsis = true;
+#endif
         }
 
         void commitLine() override {}
@@ -1564,7 +2094,7 @@ std::unique_ptr<Run> TextLine::shapeString(const SkString& str, const Cluster* c
     auto shaped = [&](std::shared_ptr<RSTypeface> typeface, bool fallback) -> std::unique_ptr<Run> {
         ShapeHandler handler(run.heightMultiplier(), run.useHalfLeading(), run.baselineShift(), str);
         RSFont font(typeface, textStyle.getCorrectFontSize(), 1, 0);
-        font.SetEdging(RSDrawing::FontEdging::ANTI_ALIAS);
+        font.SetEdging(textStyle.getFontEdging());
         font.SetHinting(RSDrawing::FontHinting::SLIGHT);
         font.SetSubpixel(true);
         std::unique_ptr<SkShaper> shaper = SkShapers::HB::ShapeDontWrapOrReorder(fOwner->getUnicode(), 
@@ -1627,7 +2157,12 @@ std::unique_ptr<Run> TextLine::shapeString(const SkString& str, const Cluster* c
         return ellipsisRun;
     };
 #ifdef ENABLE_TEXT_ENHANCE
-    // Check all allowed fonts
+    // First, check if there are specified typefaces in TextStyle (priority shaping)
+    if (auto run = tryShapeWithSpecifiedTypefaces(textStyle, shaped)) {
+        return run;
+    }
+
+    // If specified typefaces failed or not set, check all allowed fonts
     auto typefaces = fOwner->fontCollection()->findTypefaces(
             textStyle.getFontFamilies(), textStyle.getFontStyle(), textStyle.getFontArguments());
     for (const auto& typeface : typefaces) {
@@ -1788,14 +2323,53 @@ void adjustTextRange(TextRange& textRange, const Run* run, TextLine::TextAdjustm
         textRange = updatedTextRange;
     }
 }
+
+// Clamp textRange into [runRange.start, runRange.end]. If the caller's range
+// does not overlap the run at all (start > end after clamp), fall back to the
+// full runRange to preserve the [start <= end] invariant and avoid downstream
+// `originalTextRange.end - 1` underflow. Used to prevent adjustTextRange from
+// expanding the range across run boundaries on combining-mark-heavy text
+// where only the base char carries kGlyphClusterStart.
+TextRange clampTextRangeToRun(TextRange textRange, TextRange runRange) {
+    textRange.start = std::max(textRange.start, runRange.start);
+    textRange.end = std::min(textRange.end, runRange.end);
+    if (textRange.start > textRange.end) {
+        textRange = runRange;
+    }
+    return textRange;
+}
+
+// Clamp ClipContext.pos / .size so that pos + size never exceeds runSize.
+// pos is clamped first, then size is bounded by (runSize - pos) — this order
+// avoids `pos + size` overflow when size underflows to SIZE_MAX.
+void clampClipContextPosSize(size_t& pos, size_t& size, size_t runSize) {
+    if (runSize == 0) {
+        pos = 0;
+        size = 0;
+        return;
+    }
+    if (pos >= runSize) {
+        pos = runSize - 1;
+    }
+    size_t maxRemaining = runSize - pos;
+    if (size > maxRemaining) {
+        size = maxRemaining;
+    }
+}
 } // namespace
 
 TextLine::ClipContext TextLine::getRunClipContextByRange(
     const Run* run, TextRange textRange, TextLine::TextAdjustment textAdjustment, SkScalar textStartInLine) const {
     ClipContext result = {run, 0, run->size(), 0, SkRect::MakeEmpty(), 0, false};
+    TextRange runRange = run->textRange();
+    // Clamp before & after adjustTextRange: it can expand the range across run
+    // boundaries on combining-mark-heavy text where only the base char carries
+    // kGlyphClusterStart (see clampTextRangeToRun for details).
+    textRange = clampTextRangeToRun(textRange, runRange);
     TextRange originalTextRange(textRange); // We need it for proportional measurement
     // Find [start:end] clusters for the text
     adjustTextRange(textRange, run, textAdjustment);
+    textRange = clampTextRangeToRun(textRange, runRange);
 
     Cluster* start = &fOwner->cluster(getValidClusterIndex(fOwner, textRange.start, originalTextRange.start));
     Cluster* end = &fOwner->cluster(getValidClusterIndex(fOwner, textRange.end - (textRange.width() == 0 ? 0 : 1),
@@ -1806,6 +2380,9 @@ TextLine::ClipContext TextLine::getRunClipContextByRange(
     }
     result.pos = start->startPos();
     result.size = (end->isHardBreak() ? end->startPos() : end->endPos()) - start->startPos();
+    // Final guard: never let (pos + size) exceed run->size(), otherwise
+    // downstream callers (e.g. globalClusterIndex) read out of bounds.
+    clampClipContextPosSize(result.pos, result.size, run->size());
     auto textStartInRun = run->positionX(start->startPos());
 
     if (!run->leftToRight()) {
@@ -1842,7 +2419,7 @@ TextLine::ClipContext TextLine::measureTextInsideOneRun(TextRange textRange, con
     SkScalar textOffsetInRunInLine, bool includeGhostSpaces, TextAdjustment textAdjustment) const {
     ClipContext result = {run, 0, run->size(), 0, SkRect::MakeEmpty(), 0, false};
 
-    if (run->fEllipsis) {
+    if (run->fEllipsis || run->fHyphen) {
         // Both ellipsis and placeholders can only be measured as one glyph
         result.fTextShift = runOffsetInLine;
         result.clip = SkRect::MakeXYWH(runOffsetInLine, sizes().runTop(run, this->fAscentStyle), run->advance().fX,
@@ -2022,6 +2599,12 @@ void TextLine::iterateThroughClustersInGlyphsOrder(bool reversed,
     directional_for_each(runs, !reversed, [&](decltype(runs[0]) r) {
         if (ignore) return;
         auto run = this->fOwner->run(r);
+        if (!fClusterRange.intersects(run.clusterRange()) || !fGhostClusterRange.intersects(run.clusterRange())) {
+            TEXT_LOGW("Cluster range not intersects, fClusterRange[%{public}zu,%{public}zu)",
+                fClusterRange.start, fClusterRange.end);
+            logUnicodeDataAroundIndex(fOwner, fOwner->cluster(fClusterRange.start).textRange().start);
+            return;
+        }
         auto trimmedRange = fClusterRange.intersection(run.clusterRange());
         auto trailedRange = fGhostClusterRange.intersection(run.clusterRange());
         SkASSERT(trimmedRange.start == trailedRange.start);
@@ -2113,11 +2696,13 @@ SkScalar TextLine::iterateThroughSingleRunByStyles(TextAdjustment textAdjustment
     };
 #endif
 
+#ifdef ENABLE_TEXT_ENHANCE
+    if (run->fEllipsis || run->fHyphen) {
+#else
     if (run->fEllipsis) {
+#endif
         // Extra efforts to get the ellipsis text style
         ClipContext clipContext = correctContext(run->textRange(), 0.0f);
-        TextRange testRange(run->fClusterStart, run->fClusterStart + run->textRange().width());
-        
 #ifdef ENABLE_TEXT_ENHANCE
         BlockIndex blockRangeEnd = (fBlockRange.end < fOwner->styles().size())
             ? fBlockRange.end + 1 : fOwner->styles().size();
@@ -2125,17 +2710,20 @@ SkScalar TextLine::iterateThroughSingleRunByStyles(TextAdjustment textAdjustment
             auto block = fOwner->styles().begin() + index;
             TextRange intersect = intersected(
                     block->fRange, TextRange(run->textRange().start, run->textRange().end));
-            if (intersect.width() > 0) {
-                visitor(fTextRangeReplacedByEllipsis, block->fStyle, clipContext);
-                return run->advance().fX;
-            }
-            if (block->fRange.start >= run->fClusterStart &&
-                block->fRange.end < run->fClusterStart) {
-                visitor(fTextRangeReplacedByEllipsis, block->fStyle, clipContext);
+            if (intersect.width() > 0 || (block->fRange.start >= run->fClusterStart &&
+                block->fRange.end < run->fClusterStart)) {
+                if (run->fEllipsis) {
+                    visitor(fTextRangeReplacedByEllipsis, block->fStyle, clipContext);
+                }
+                if (run->fHyphen) {
+                    visitor(run->textRange(), block->fStyle, clipContext);
+                }
                 return run->advance().fX;
             }
         }
 #else
+        TextRange testRange(run->fClusterStart, run->fClusterStart + run->textRange().width());
+
         for (BlockIndex index = fBlockRange.start; index < fBlockRange.end; ++index) {
             auto block = fOwner->styles().begin() + index;
             auto intersect = intersected(block->fRange, testRange);
@@ -2217,6 +2805,23 @@ SkScalar TextLine::iterateThroughSingleRunByStyles(TextAdjustment textAdjustment
         auto runStyleTextRange = TextRange(start, start + size);
         ClipContext clipContext = correctContext(runStyleTextRange, textOffsetInRun);
         textOffsetInRun += clipContext.clip.width();
+#ifdef ENABLE_TEXT_ENHANCE
+        // Border gaps belong outside the box: move the clip's left edge past the
+        // block's start gap so boxes, decorations and shadows hug the text. The
+        // accumulation above keeps the legacy width semantics, so run positioning
+        // and the totalWidth check are unaffected. Auto-spacing gaps return 0 here
+        // and keep their legacy clip coverage.
+        if (styleType != StyleType::kNone && run->leftToRight()) {
+            clipContext.clip.fLeft += this->materializedBorderGapBefore(runStyleTextRange.start);
+            // Trailing ghost spaces never widen a border box: like the left edge above,
+            // the box hugs the last visible cluster and the line break materializes its
+            // right gap there (trailingBorderGap). Only a border box trims the spaces -
+            // a plain background fill keeps its ghost-space coverage.
+            if (styleType == StyleType::kBackground && prevStyle->getBackgroundRect().borderWidth > 0) {
+                clipContext.clip.fRight -= this->trailingGhostAdvanceInRange(runStyleTextRange);
+            }
+        }
+#endif
         if (clipContext.clip.height() == 0) {
             continue;
         }
@@ -2312,6 +2917,9 @@ void TextLine::iterateThroughVisualRuns(EllipsisReadStrategy ellipsisReadStrateg
     }
 
     for (auto& runIndex : fRunsInVisualOrder) {
+        if (runIndex >= fOwner->runs().size()) {
+            continue;
+        }
         context.runIndex = runIndex;
         // add the lastClipRun's left ellipsis if necessary
         if (!context.isAlreadyUseEllipsis && fEllipsisIndex == runIndex &&
@@ -2498,14 +3106,15 @@ LineMetrics TextLine::getMetrics() const {
     result.fLeft = this->offset().fX;
     // This is Flutter definition of a baseline
     result.fBaseline = this->offset().fY + this->height() - this->sizes().descent();
-    result.fLineNumber = this - fOwner->lines().begin();
 #ifdef ENABLE_TEXT_ENHANCE
+    result.fLineNumber = fLineIndex;
     result.fWidthWithSpaces = fWidthWithSpaces;
     result.fTopHeight = this->offset().fY;
 
     // Fill out the style parts
     this->iterateThroughVisualRuns(EllipsisReadStrategy::READ_REPLACED_WORD, false,
 #else
+    result.fLineNumber = this - fOwner->lines().begin();
     this->iterateThroughVisualRuns(false,
 #endif
         [this, &result]
@@ -2593,6 +3202,16 @@ void TextLine::getRectsForRange(TextRange textRange0,
                     intersect, run, runOffsetInLine, 0, true, TextAdjustment::GraphemeGluster);
             SkRect clip = context.clip;
             clip.offset(lineContext.fTextShift - context.fTextShift, 0);
+#ifdef ENABLE_TEXT_ENHANCE
+            // The box's right border gap is charged to the cluster after the range
+            // (fAutoSpacings) or to the line advance (trailingBorderGap), so the raw
+            // clip's right edge stops at the last glyph. Extend it over the following
+            // gap so the rect covers the right border, mirroring the left edge which
+            // already spans the range's entering gap (positionX uses fAutoSpacings.fY).
+            if (run->leftToRight()) {
+                clip.fRight += this->borderGapAfterRange(intersect, textRange0.end);
+            }
+#endif
 
             switch (rectHeightStyle) {
                 case RectHeightStyle::kMax:
@@ -2802,6 +3421,18 @@ void TextLine::extendCoordinateRange(PositionWithAffinity& positionWithAffinity)
         }
     }
 }
+
+PositionWithAffinity TextLine::getCharacterPositionAtCoordinate(SkScalar dx, RSDrawing::TextEncoding encoding) {
+    PositionWithAffinity utf16UnitPos = this->getGlyphPositionAtCoordinate(dx);
+    // UTF-16: return directly
+    if (encoding == RSDrawing::TextEncoding::UTF16) {
+        return utf16UnitPos;
+    }
+    // UTF-8: convert from UTF-16 position
+    fOwner->ensureUTF16Mapping();
+    size_t utf8Index = fOwner->getUTF8Index(utf16UnitPos.position);
+    return {SkToS32(utf8Index), utf16UnitPos.affinity};
+}
 #endif
 
 PositionWithAffinity TextLine::getGlyphPositionAtCoordinate(SkScalar dx) {
@@ -2929,6 +3560,7 @@ PositionWithAffinity TextLine::getGlyphPositionAtCoordinate(SkScalar dx) {
                                          ? 0
                                          : SkScalarFloorToInt(delta / averageGraphemeWidth);
 #ifdef ENABLE_TEXT_ENHANCE
+                    graphemeIndex = std::clamp(graphemeIndex, 0, static_cast<int>(graphemes.size() - 1));
                     auto graphemeCenter = glyphemePosLeft + graphemeIndex * averageGraphemeWidth +
                                           averageGraphemeWidth * fOwner->getTextSplitRatio();
 #else
@@ -3025,41 +3657,9 @@ void TextLine::getRectsForPlaceholders(std::vector<TextBox>& boxes) {
 }
 
 #ifdef ENABLE_TEXT_ENHANCE
-size_t getPrevGlyphsIndex(const ClusterRange& range, ParagraphImpl* owner, RunIndex& prevRunIndex)
-{
-    if (owner == nullptr) {
-        return 0;
-    }
-
-    size_t glyphsIndex = 0;
-    auto clusterIndex = range.start - 1;
-    prevRunIndex = owner->cluster(clusterIndex).runIndex();
-    if (prevRunIndex != owner->cluster(range.start).runIndex()) {
-        // Belongs to a different run.
-        return 0;
-    }
-
-    for (; clusterIndex >= 0; clusterIndex--) {
-        RunIndex runIndex = owner->cluster(clusterIndex).runIndex();
-        if (prevRunIndex != runIndex) {
-            // Found a different run.
-            break;
-        }
-
-        glyphsIndex++;
-
-        if (clusterIndex == 0) {
-            // All belong to the first run.
-            break;
-        }
-    }
-
-    return glyphsIndex;
-}
-
 int getEndWhitespaceCount(const ClusterRange& range, ParagraphImpl* owner)
 {
-    if (owner == nullptr) {
+    if (owner == nullptr || range.start >= range.end) {
         return 0;
     }
 
@@ -3092,7 +3692,7 @@ size_t TextLine::getGlyphCount() const
     return glyphCount;
 }
 
-std::unique_ptr<TextLineBase> TextLine::createTruncatedLine(double width, EllipsisModal ellipsisMode,
+std::shared_ptr<TextLineBase> TextLine::createTruncatedLine(double width, EllipsisModal ellipsisMode,
     const std::string& ellipsisStr)
 {
     if (width <= 0 || (ellipsisMode != EllipsisModal::HEAD && ellipsisMode != EllipsisModal::MULTILINE_HEAD &&
@@ -3119,7 +3719,7 @@ std::unique_ptr<TextLineBase> TextLine::createTruncatedLine(double width, Ellips
             textLine.createTailEllipsis(widthVal, SkString(ellipsisStr), true, fOwner->getWordBreakType());
         }
     }
-    return std::make_unique<TextLineBaseImpl>(std::make_unique<TextLine>(std::move(textLine)));
+    return std::make_shared<TextLineBaseImpl>(std::make_shared<TextLine>(std::move(textLine)));
 }
 
 double TextLine::getTrailingSpaceWidth() const
@@ -3212,6 +3812,7 @@ void TextLine::setBreakWithHyphen(bool breakWithHyphen)
         SkString dash("-");
         if (fHyphenRun == nullptr) {
             fHyphenRun = shapeString(dash, &cluster);
+            fHyphenRun->fHyphen = true;
             fHyphenRun->setOwner(fOwner);
         }
 
@@ -3294,49 +3895,40 @@ int32_t TextLine::getStringIndexForPosition(SkPoint point) const
     return index;
 }
 
-std::vector<RSRect> getAllRectInfo(const ClusterRange& range, ParagraphImpl* owner)
+// Extracts the glyph bounding rect for a single cluster (handles multi-glyph clusters).
+static RSRect getClusterGlyphBounds(const Cluster& cluster)
 {
-    std::vector<RSRect> rectVec;
-    if (owner == nullptr) {
-        return rectVec;
+    auto run = cluster.runOrNull();
+    if (run == nullptr) {
+        TEXT_LOGE("Run is null, textIndex=%{public}zu", cluster.textRange().start);
+        return {};
     }
 
-    // If it is not the first line, you need to get the GlyphsIndex of the first character.
-    size_t glyphsIndex  = 0;
-    RunIndex prevRunIndex = 0;
-    if (range.start > 0) {
-        glyphsIndex = getPrevGlyphsIndex(range, owner, prevRunIndex);
+    size_t glyphStart = cluster.startPos();
+    size_t glyphEnd = cluster.endPos();
+
+    if (glyphStart >= run->size() || glyphStart >= glyphEnd) {
+        TEXT_LOGE("Invalid glyph range [%{public}zu, %{public}zu), "
+            "runSize=%{public}zu, textIndex=%{public}zu", glyphStart, glyphEnd, run->size(), cluster.textRange().start);
+        return {};
     }
 
-    for (auto clusterIndex = range.start; clusterIndex < range.end; clusterIndex++) {
-        RunIndex runIndex = owner->cluster(clusterIndex).runIndex();
-        if (prevRunIndex != runIndex) {
-            glyphsIndex = 0;
-        }
+    if (glyphEnd > run->size()) {
+        glyphEnd = run->size();
+    }
 
-        auto run = owner->cluster(clusterIndex).runOrNull();
-        if (run == nullptr) {
-            break;
-        }
+    RSRect clusterBounds;
+    run->font().GetWidths(&run->glyphs()[glyphStart], 1, nullptr, &clusterBounds);
 
-        SkGlyphID glyphId = run->glyphs()[glyphsIndex];
+    for (size_t g = glyphStart + 1; g < glyphEnd; ++g) {
         RSRect glyphBounds;
-        run->font().GetWidths(&glyphId, 1, nullptr, &glyphBounds);
-        rectVec.push_back(glyphBounds);
-        glyphsIndex++;
-        prevRunIndex = runIndex;
+        run->font().GetWidths(&run->glyphs()[g], 1, nullptr, &glyphBounds);
+        if (glyphBounds.IsValid()) {
+            clusterBounds.Join(glyphBounds);
+        }
     }
 
-    return rectVec;
-}
-
-RSRect getClusterRangeBounds(const ClusterRange& range, ParagraphImpl* owner) {
-    auto rectVec = getAllRectInfo(range, owner);
-    RSRect finalRect{0.0, 0.0, 0.0, 0.0};
-    for (const auto& rect : rectVec) {
-        finalRect.Join(rect);
-    }
-    return finalRect;
+    return clusterBounds;
 }
 
 bool TextLine::isLineHeightDominatedByRun(const Run& run) {
@@ -3440,27 +4032,6 @@ void TextLine::shiftTextByVerticalAlignment(Run& run, TextVerticalAlign Vertical
     run.setVerticalAlignShift(shift);
 }
 
-void TextLine::applyPlaceholderVerticalShift() {
-    TextVerticalAlign VerticalAlignment = fOwner->getParagraphStyle().getVerticalAlignment();
-
-    ClusterRange clustersRange = clusters();
-    ClusterIndex curClusterIndex = clustersRange.start;
-    // Reset textStyle vertical shift for current line's first run
-    const Run& run = fOwner->runByCluster(curClusterIndex);
-    resetBlobShift(run);
-
-    while (curClusterIndex < clustersRange.end) {
-        Run& run = fOwner->runByCluster(curClusterIndex);
-        ClusterRange groupClusterRange = {std::max(curClusterIndex, run.clusterRange().start),
-            std::min(clustersRange.end, run.clusterRange().end)};
-
-        if (run.isPlaceholder()) {
-            shiftPlaceholderByVerticalAlignMode(run, VerticalAlignment);
-        }
-        curClusterIndex = groupClusterRange.end;
-    }
-}
-
 void TextLine::applyVerticalShift() {
     TextVerticalAlign verticalAlignment = fOwner->getParagraphStyle().getVerticalAlignment();
     if (verticalAlignment == TextVerticalAlign::BASELINE) {
@@ -3483,6 +4054,10 @@ void TextLine::applyVerticalShift() {
     if (ellipsis()) {
         shiftTextByVerticalAlignment(*ellipsis(), verticalAlignment);
     }
+
+    if (fHyphenRun != nullptr && fBreakWithHyphen) {
+        shiftTextByVerticalAlignment(*fHyphenRun, verticalAlignment);
+    }
 }
 
 void TextLine::refreshLineEllipsis() {
@@ -3490,12 +4065,33 @@ void TextLine::refreshLineEllipsis() {
         return;
     }
 
-    TextIndex replaceTextIndex = fOwner->IsEllipsisReplaceFitCluster() ?
-        ellipsis()->textRange().start : ellipsis()->textRange().start - 1;
+    TextIndex replaceTextIndex = 0;
+    if (fOwner->paragraphStyle().getEllipsisMod() == EllipsisModal::MULTILINE_HEAD) {
+        replaceTextIndex = getTextRangeReplacedByEllipsis().end;
+    } else {
+        replaceTextIndex = fOwner->IsEllipsisReplaceFitCluster() ?
+            ellipsis()->textRange().start : ellipsis()->textRange().start - 1;
+    }
     ClusterIndex clusterIndex = fOwner->clusterIndex(replaceTextIndex);
     size_t runIndex = fOwner->cluster(clusterIndex).runIndex() + fOwner->getEllipsisRunIndexOffset();
     ellipsis()->fIndex = runIndex;
     setEllipsisRunIndex(runIndex);
+}
+
+void TextLine::refreshLineHyphen() {
+    if (fHyphenRun == nullptr || !fBreakWithHyphen || fClusterRange.end == 0) {
+        return;
+    }
+
+    // splitRuns() re-indexes all runs, so the stale fHyphenIndex recorded at
+    // line-breaking time no longer matches any run of this line and the hyphen
+    // glyph would never be painted. Re-attach the hyphen run to the run that
+    // now contains the last cluster of this line (the same cluster that
+    // setBreakWithHyphen() used).
+    ClusterIndex endIx = fClusterRange.end - 1;
+    size_t runIndex = fOwner->cluster(endIx).runIndex();
+    fHyphenRun->fIndex = runIndex;
+    fHyphenIndex = runIndex;
 }
 
 void TextLine::refreshLineRuns() {
@@ -3505,13 +4101,20 @@ void TextLine::refreshLineRuns() {
 
     auto& start = fOwner->cluster(clustersWithSpaces().start);
     auto& end = fOwner->cluster(clustersWithSpaces().end - 1);
-    size_t numRuns = end.runIndex() - start.runIndex() + 1;
+    size_t startRunIndex = start.runIndex();
+    size_t endRunIndex = end.runIndex();
+    if (endRunIndex < startRunIndex || endRunIndex >= fOwner->runs().size()) {
+        TEXT_LOGE("Invalid run range [%{public}zu, %{public}zu)], "
+            "runSize=%{public}zu,", startRunIndex, endRunIndex, fOwner->runs().size());
+        return;
+    }
+    size_t numRuns = endRunIndex - startRunIndex + 1;
     constexpr int kPreallocCount = 4;
     AutoSTArray<kPreallocCount, SkUnicode::BidiLevel> runLevels(numRuns);
     size_t runLevelsIndex = 0;
     std::vector<RunIndex> placeholdersInOriginalOrder;
     InternalLineMetrics maxRunMetrics = getMaxRunMetrics();
-    for (auto runIndex = start.runIndex(); runIndex <= end.runIndex(); ++runIndex) {
+    for (auto runIndex = startRunIndex; runIndex <= endRunIndex; ++runIndex) {
         Run& run = fOwner->run(runIndex);
         runLevels[runLevelsIndex++] = run.fBidiLevel;
         maxRunMetrics.add(
@@ -3539,73 +4142,93 @@ void TextLine::refreshLineRuns() {
 
 void TextLine::refresh() {
     refreshLineEllipsis();
+    // Refresh hyphen run index (runs may have been re-indexed by splitRuns)
+    refreshLineHyphen();
     // Refresh line runs order
     refreshLineRuns();
 }
 
 RSRect TextLine::getImageBounds() const
 {
-    // Look for the first non-space character from the end and get its advance and index
-    // to calculate the final image bounds.
-    SkRect rect = {0.0, 0.0, 0.0, 0.0};
-    int endWhitespaceCount = getEndWhitespaceCount(fGhostClusterRange, fOwner);
-    size_t endWhitespaceCountVal = static_cast<size_t>(endWhitespaceCount);
-    if (endWhitespaceCountVal == (fGhostClusterRange.end - fGhostClusterRange.start)) {
-        // Full of Spaces.
+    // Single-pass computation: iterate clusters once, tracking first/last visible glyph
+    // bounds, leading whitespace advance, and vertical extent — all in one traversal.
+    if (fOwner == nullptr) {
         return {};
     }
-    SkScalar endAdvance = usingAutoSpaceWidth(&fOwner->cluster(fGhostClusterRange.end - endWhitespaceCountVal - 1));
 
-    // The first space width of the line needs to be added to the x value.
+    size_t rangeStart = fGhostClusterRange.start;
+    size_t rangeEnd = fGhostClusterRange.end;
+    if (rangeStart >= rangeEnd) {
+        return {};
+    }
+
     SkScalar startWhitespaceAdvance = 0.0;
-    size_t startWhitespaceCount = 0;
-    for (auto clusterIndex = fGhostClusterRange.start; clusterIndex < fGhostClusterRange.end; clusterIndex++) {
-        if (fOwner->cluster(clusterIndex).isWhitespaceBreak()) {
-            startWhitespaceAdvance += fOwner->cluster(clusterIndex).width();
-            startWhitespaceCount++;
-        } else {
-            break;
+    bool hasVisible = false;
+    size_t lastVisibleIndex = rangeStart;
+    RSRect firstVisibleBounds;
+    RSRect lastVisibleBounds;
+    RSRect joinRect;
+
+    for (size_t i = rangeStart; i < rangeEnd; ++i) {
+        auto& cluster = fOwner->cluster(i);
+
+        if (cluster.isWhitespaceBreak()) {
+            if (!hasVisible) {
+                // Still in the leading whitespace zone — accumulate advance.
+                startWhitespaceAdvance += cluster.width();
+            }
+            // Middle or trailing whitespace: skip without updating lastVisible.
+            continue;
         }
+
+        // --- Visible (non-whitespace) cluster ---
+        lastVisibleIndex = i;
+        RSRect bounds = getClusterGlyphBounds(cluster);
+
+        if (!hasVisible) {
+            hasVisible = true;
+            firstVisibleBounds = bounds;
+            joinRect = bounds;
+        } else {
+            joinRect.Join(bounds);
+        }
+        lastVisibleBounds = bounds;
     }
 
-    // Gets rect information for all characters in line.
-    auto rectVec = getAllRectInfo(fGhostClusterRange, fOwner);
-    // Calculate the final y and height.
-    auto joinRect = rectVec[startWhitespaceCount];
-    for (size_t i = startWhitespaceCount + 1; i < rectVec.size() - endWhitespaceCountVal; ++i) {
-        joinRect.Join(rectVec[i]);
+    if (!hasVisible) {
+        // Entire line consists of whitespace.
+        return {};
     }
 
+    SkScalar endAdvance = usingAutoSpaceWidth(&fOwner->cluster(lastVisibleIndex));
     SkScalar lineWidth = width();
-    auto endRect = rectVec[rectVec.size() - endWhitespaceCountVal - 1];
-    SkScalar x = rectVec[startWhitespaceCount].GetLeft() + startWhitespaceAdvance;
+    SkScalar x = firstVisibleBounds.GetLeft() + startWhitespaceAdvance;
     SkScalar y = joinRect.GetBottom();
-    SkScalar width = lineWidth - (endAdvance - endRect.GetLeft() - endRect.GetWidth()) - x;
-    SkScalar height = joinRect.GetHeight();
+    SkScalar w = lineWidth - (endAdvance - lastVisibleBounds.GetLeft() - lastVisibleBounds.GetWidth()) - x;
+    SkScalar h = joinRect.GetHeight();
 
-    rect.setXYWH(x, y, width, height);
-    return {rect.fLeft, rect.fTop, rect.fRight, rect.fBottom};
+    return {x, y, x + w, y + h};
 }
 
 std::vector<std::unique_ptr<RunBase>> TextLine::getGlyphRuns() const
 {
     std::vector<std::unique_ptr<RunBase>> runBases;
-    size_t num = 0;
     // Gets the offset position of the current line across the paragraph
-    size_t pos = fClusterRange.start;
-    size_t trailSpaces = 0;
-    for (auto& blob: fTextBlobCache) {
-        ++num;
+    GlyphRange glyphRange = fOwner->getGlyphRangeForCharacterRange(fText.start, fText.end);
+    size_t pos = glyphRange.start;
+    SkScalar trailSpacesWidth = 0.0;
+    for (size_t i = 0; i < fTextBlobCache.size(); i++) {
+        auto& blob = fTextBlobCache[i];
         if (blob.fVisitor_Size == 0) {
             continue;
         }
-        if (num == fTextBlobCache.size()) {
-            // Counts how many tabs have been removed from the end of the current line
-            trailSpaces = fGhostClusterRange.width() - fClusterRange.width();
+        if ((i + 1) == fTextBlobCache.size()) {
+            trailSpacesWidth = spacesWidth();
         }
+        const TextStyle& textStyle = fTextStyleCache.at(i);
         std::unique_ptr<RunBaseImpl> runBaseImplPtr = std::make_unique<RunBaseImpl>(
             blob.fBlob, blob.fOffset, blob.fPaint, blob.fClippingNeeded, blob.fClipRect,
-            blob.fVisitor_Run, blob.fVisitor_Pos, pos, trailSpaces, blob.fVisitor_Size);
+            blob.fVisitor_Run, blob.fVisitor_Pos, pos, trailSpacesWidth, blob.fVisitor_Size, textStyle);
 
         // Calculate the position of each blob, relative to the entire paragraph
         pos += blob.fVisitor_Size;
@@ -3682,9 +4305,15 @@ TextLine TextLine::CloneSelf()
 
     textLine.fRoundRectAttrs = this->fRoundRectAttrs;
     textLine.fTextBlobCache = this->fTextBlobCache;
+    textLine.fTextStyleCache = this->fTextStyleCache;
+    textLine.fTextStyleCachePopulated = this->fTextStyleCachePopulated;
     textLine.fTextRangeReplacedByEllipsis = this->fTextRangeReplacedByEllipsis;
     textLine.fEllipsisIndex = this->fEllipsisIndex;
+    textLine.fLineIndex = this->fLineIndex;
     textLine.fLastClipRunLtr = this->fLastClipRunLtr;
+    textLine.fIsArcText = this->fIsArcText;
+    textLine.fArcTextState = this->fArcTextState;
+    textLine.fDecorationContext = this->fDecorationContext;
     return textLine;
 }
 void TextLine::updateTextLinePaintAttributes() {
@@ -3704,6 +4333,87 @@ void TextLine::updateTextLinePaintAttributes() {
             fHasShadows = true;
         }
     }
+}
+
+void TextLine::trimLine(size_t trimStart, SkScalar decreaseWidth) {
+    if (trimStart > fGhostClusterRange.end || trimStart <= fGhostClusterRange.start) {
+        return;
+    }
+
+    resetLineAutoSpacing(trimStart);
+    fAdvance.fX -= decreaseWidth;
+    fWidthWithSpaces -= decreaseWidth;
+    fGhostClusterRange.end = trimStart;
+    fClusterRange.end = trimStart;
+    size_t lineEnd = fOwner->cluster(trimStart).textRange().start;
+    fText.end = lineEnd;
+    fTextExcludingSpaces.end = lineEnd;
+    fTextIncludingNewlines.end = lineEnd;
+    refresh();
+    refreshLineMetrics();
+}
+
+void TextLine::refreshLineMetrics() {
+    if (fGhostClusterRange == EMPTY_RANGE) {
+        return;
+    }
+
+    fSizes.clean();
+    fMaxRunMetrics.clean();
+    for (size_t clusterIndex = fGhostClusterRange.start; clusterIndex < fGhostClusterRange.end; ++clusterIndex) {
+        Run& run = fOwner->cluster(clusterIndex).run();
+        fSizes.add(&run);
+#ifdef ENABLE_TEXT_ENHANCE
+        // Mirror the TextLine constructor: the border reservation must survive the
+        // updateFontSize/reflow metric rebuild, or getRectForRange/getLineMetrics
+        // lose the +2w reservation those paths recompute
+        fMaxRunMetrics.add(InternalLineMetrics(run.correctAscent() - run.borderWidth(),
+                                               run.correctDescent() + run.borderWidth(),
+                                               run.fFontMetrics.fLeading));
+#else
+        fMaxRunMetrics.add(InternalLineMetrics(run.correctAscent(), run.correctDescent(), run.fFontMetrics.fLeading));
+#endif
+    }
+
+    fAdvance.fY = fSizes.height();
+}
+
+SkScalar TextLine::reflowFromPreviousLine(size_t wordBoundaryStart) {
+    if (wordBoundaryStart >= fGhostClusterRange.start) {
+        return 0.0f;
+    }
+
+    SkScalar increaWidth = 0.0f;
+    for (size_t start = wordBoundaryStart; start < fGhostClusterRange.start; ++start) {
+        increaWidth += fOwner->cluster(start).width();
+    }
+
+    fAdvance.fX += increaWidth;
+    fWidthWithSpaces += increaWidth;
+    fGhostClusterRange.start = wordBoundaryStart;
+    fClusterRange.start = wordBoundaryStart;
+    size_t lineStart = fOwner->cluster(fGhostClusterRange.start).textRange().start;
+    fText.start = lineStart;
+    fTextExcludingSpaces.start = lineStart;
+    fTextIncludingNewlines.start = lineStart;
+
+    BlockIndex lineBlockStartIndex = fOwner->findBlockByTextIndexReverse(lineStart);
+    if (lineBlockStartIndex == EMPTY_INDEX) {
+        LOGE("Reflow wrong block index");
+    }
+    fBlockRange.start = lineBlockStartIndex;
+
+    refresh();
+    refreshLineMetrics();
+    return increaWidth;
+}
+
+bool TextLine::startWithIdeographic() const {
+    return fOwner->cluster(clustersWithSpaces().start).isIdeographic();
+}
+
+bool TextLine::endWithIdeographic() const {
+    return fOwner->cluster(clustersWithSpaces().end - 1).isIdeographic();
 }
 #endif
 }  // namespace textlayout

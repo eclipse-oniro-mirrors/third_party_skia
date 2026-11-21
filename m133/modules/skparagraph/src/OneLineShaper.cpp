@@ -7,7 +7,9 @@
 #ifdef ENABLE_TEXT_ENHANCE
 #include "src/Run.h"
 #include "include/TextGlobalConfig.h"
+#include "log.h"
 #include "trace.h"
+#include <securec.h>
 #endif
 
 #include <algorithm>
@@ -46,6 +48,20 @@ void OneLineShaper::commitRunBuffer(const RunInfo&) {
         }
         addUnresolvedWithRun(block);
     });
+
+#ifdef ENABLE_TEXT_ENHANCE
+    // For runs containing zero-width/format control characters with no glyphs,
+    // mark them to skip fallback and create zero-width runs later
+    if (fCurrentRun->size() == 0 && oldUnresolvedCount == fUnresolvedBlocks.size()) {
+        TEXT_LOGI("Failed to commit runBuffer, marking zero width run to skip fallback, "
+            "textRange [%{public}zu,%{public}zu)", fCurrentRun->fTextRange.start, fCurrentRun->fTextRange.end);
+        // Create an unresolved block with zero-width marker
+        RunBlock unresolvedBlock(fCurrentRun->fTextRange);
+        unresolvedBlock.fIsZeroWidth = true;
+        fUnresolvedBlocks.push_back(unresolvedBlock);
+        return;  // Don't call addFullyResolved, will be handled in finish()
+    }
+#endif
 
     // Fill all the gaps between unresolved blocks with resolved ones
     if (oldUnresolvedCount == fUnresolvedBlocks.size()) {
@@ -254,9 +270,17 @@ void OneLineShaper::shapeUnresolvedTextSeparatelyFromUnresolvedBlock(
     TEXT_TRACE_FUNC();
     std::deque<OneLineShaper::RunBlock> stagedUnresolvedBlocks;
     size_t unresolvedBlockCount = fUnresolvedBlocks.size();
+    bool requiresShaping = false;
     while (unresolvedBlockCount-- > 0) {
         RunBlock unresolvedBlock = fUnresolvedBlocks.front();
         fUnresolvedBlocks.pop_front();
+
+        // Skip zero-width marked blocks - keep them in staged without processing
+        if (unresolvedBlock.fIsZeroWidth) {
+            stagedUnresolvedBlocks.emplace_back(unresolvedBlock);
+            continue;
+        }
+        requiresShaping = true;
 
         if (unresolvedBlock.fText.width() <= 1 || unresolvedBlock.fRun == nullptr) {
             stagedUnresolvedBlocks.emplace_back(unresolvedBlock);
@@ -266,13 +290,96 @@ void OneLineShaper::shapeUnresolvedTextSeparatelyFromUnresolvedBlock(
         splitUnresolvedBlockAndStageResolvedSubBlock(stagedUnresolvedBlocks, unresolvedBlock);
     }
 
-    this->matchResolvedFonts(textStyle, visitor);
+    if (requiresShaping) {
+        this->matchResolvedFonts(textStyle, visitor);
+    }
 
     while (!stagedUnresolvedBlocks.empty()) {
         auto block = stagedUnresolvedBlocks.front();
         stagedUnresolvedBlocks.pop_front();
         fUnresolvedBlocks.emplace_back(block);
     }
+}
+#endif
+
+#ifdef ENABLE_TEXT_ENHANCE
+std::shared_ptr<RSTypeface> OneLineShaper::obtainTypefaceForPlaceholder(const TextStyle& style) {
+    // Use system default fallback for cross-platform compatibility
+    // Pass space character as it's universally available across fonts
+    std::shared_ptr<RSTypeface> typeface =
+        fParagraph->fFontCollection->defaultFallback(' ', style.getFontStyle(), style.getLocale());
+
+    if (typeface != nullptr) {
+        return typeface;
+    }
+
+    // If defaultFallback fails, try to get any available typeface
+    std::vector<std::shared_ptr<RSTypeface>> typefaces =
+        fParagraph->fFontCollection->findTypefaces({}, style.getFontStyle(), style.getFontArguments());
+
+    if (typefaces.empty()) {
+        return nullptr;
+    }
+
+    TEXT_LOGW("Failed to find default fallback typeface, using first available typeface");
+    return typefaces.front();
+}
+
+RSFont OneLineShaper::createConfiguredFont(
+    std::shared_ptr<RSTypeface> typeface, const TextStyle& style) {
+    RSFont font(typeface, style.getFontSize(), 1, 0);
+    font.SetEdging(style.getFontEdging());
+    font.SetHinting(fParagraph->paragraphStyle().hintingIsOn()
+        ? RSDrawing::FontHinting::SLIGHT : RSDrawing::FontHinting::NONE);
+    font.SetSubpixel(true);
+    font.SetBaselineSnap(false);
+    return font;
+}
+
+SkGlyphID OneLineShaper::obtainSpaceGlyphId(const RSFont& font) {
+    SkGlyphID spaceGlyph = font.UnicharToGlyph(' ');
+    if (spaceGlyph == 0) {
+        // If even space glyph is not available, use .notdef (glyph 0)
+        TEXT_LOGW("Font has no space glyph, using .notdef");
+    }
+    return spaceGlyph;
+}
+
+void OneLineShaper::fillRunWithZeroWidthData(
+    Run* run, SkGlyphID spaceGlyph, size_t charCount) {
+    for (size_t i = 0; i < charCount; ++i) {
+        run->fGlyphs[i] = spaceGlyph;
+        run->fPositions[i] = SkPoint::Make(0, 0);
+        run->fOffsets[i] = SkPoint::Make(0, 0);
+        run->fClusterIndexes[i] = i;
+        run->fGlyphAdvances[i] = SkPoint::Make(0, 0);
+    }
+}
+
+std::shared_ptr<Run> OneLineShaper::createZeroWidthRun(
+    const Block& block, TextRange textRange, SkScalar currentAdvanceX) {
+    const TextStyle& style = block.fStyle;
+    // Obtain typeface
+    std::shared_ptr<RSTypeface> typeface = this->obtainTypefaceForPlaceholder(style);
+    if (typeface == nullptr) {
+        TEXT_LOGE("Failed to find suitable typeface for zero width run, text range [%{public}zu,%{public}zu)",
+            textRange.start, textRange.end);
+        return nullptr;
+    }
+
+    RSFont font = this->createConfiguredFont(typeface, style);
+    SkGlyphID spaceGlyph = this->obtainSpaceGlyphId(font);
+    size_t charCount = textRange.width();
+    SkShaper::RunHandler::RunInfo info {
+        font, 0, SkVector::Make(0, 0), charCount, SkShaper::RunHandler::Range(0, textRange.width())};
+    auto run = std::make_shared<Run>(
+        fParagraph, info, textRange.start, fHeight, fUseHalfLeading, fBaselineShift, ++fUniqueRunId, currentAdvanceX);
+    // Manually fill run data with zero-width properties
+    this->fillRunWithZeroWidthData(run.get(), spaceGlyph, charCount);
+    TEXT_LOGD("Succeed in creating zero width run for "
+        "text range [%{public}zu,%{public}zu), char count %{public}zu, space glyph %{public}u",
+        textRange.start, textRange.end, charCount, spaceGlyph);
+    return run;
 }
 #endif
 
@@ -286,6 +393,17 @@ void OneLineShaper::finish(const Block& block, SkScalar height, SkScalar& advanc
         if (unresolved.fText.width() == 0) {
             continue;
         }
+
+#ifdef ENABLE_TEXT_ENHANCE
+        // Fallback: Create zero-width run for unshapeable characters
+        // This happens when characters (like zero-width chars) cannot be shaped in any available font
+        if (unresolved.fRun == nullptr) {
+            unresolved.fRun = this->createZeroWidthRun(block, unresolved.fText, advanceX);
+            // Set glyph range to contain all characters (but with zero width)
+            unresolved.fGlyphs = GlyphRange(0, unresolved.fText.width());
+        }
+#endif
+
         fResolvedBlocks.emplace_back(unresolved);
         fUnresolvedGlyphs += unresolved.fGlyphs.width();
         fParagraph->addUnresolvedCodepoints(unresolved.fText);
@@ -604,14 +722,31 @@ void OneLineShaper::matchResolvedFontsFindTypeface(const TextStyle& textStyle, s
 }
 
 void OneLineShaper::matchResolvedFontsByUnicode(const TextStyle& textStyle, const TypefaceVisitor& visitor,
-    std::vector<RunBlock>& hopelessBlocks) {
+    std::vector<RunBlock>& hopelessBlocks, THashSet<SkTypefaceID>& alreadyTriedTypefaces) {
+    // Skip fallback for marked zero-width characters
+    // They will be handled in finish() as zero-width runs
+    if (fUnresolvedBlocks.front().fIsZeroWidth) {
+        TEXT_LOGI("Failed to match resolved fonts, skipping fallback for marked zero width run");
+        // Mark as hopeless - will be handled in finish() as zero-width run
+        hopelessBlocks.push_back(fUnresolvedBlocks.front());
+        fUnresolvedBlocks.pop_front();
+        return;
+    }
+
+    processUnresolvedBlockWithFallback(textStyle, visitor, hopelessBlocks, alreadyTriedTypefaces);
+}
+
+// Process unresolved block by trying different typefaces based on unicode codepoints
+void OneLineShaper::processUnresolvedBlockWithFallback(
+    const TextStyle& textStyle, const TypefaceVisitor& visitor, std::vector<RunBlock>& hopelessBlocks, 
+    THashSet<SkTypefaceID>& alreadyTriedTypefaces) {
     auto unresolvedRange = fUnresolvedBlocks.front().fText;
     auto unresolvedText = fParagraph->text(unresolvedRange);
     const char* ch = unresolvedText.begin();
     // We have the global cache for all already found typefaces for SkUnichar
     // but we still need to keep track of all SkUnichars used in this unresolved block
     THashSet<SkUnichar> alreadyTriedCodepoints;
-    THashSet<SkTypefaceID> alreadyTriedTypefaces;
+
     while (true) {
         if (ch == unresolvedText.end()) {
             // Not a single codepoint could be resolved but we finished the block
@@ -619,6 +754,7 @@ void OneLineShaper::matchResolvedFontsByUnicode(const TextStyle& textStyle, cons
             fUnresolvedBlocks.pop_front();
             break;
         }
+
         // See if we can switch to the next DIFFERENT codepoint
         SkUnichar unicode = -1;
         while (ch != unresolvedText.end()) {
@@ -671,6 +807,21 @@ void OneLineShaper::matchResolvedFontsByUnicode(const TextStyle& textStyle, cons
 
 void OneLineShaper::matchResolvedFonts(const TextStyle& textStyle,
                                        const TypefaceVisitor& visitor) {
+    // Priority 1: Use fontTypefaces if provided (takes precedence over font families)
+    if (!textStyle.getFontTypefaces().empty()) {
+        const auto& fontTypefaces = textStyle.getFontTypefaces();
+        for (const auto& typeface : fontTypefaces) {
+            if (typeface == nullptr) {
+                continue;
+            }
+            if (visitor(typeface) == Resolved::Everything) {
+                // All text resolved with priority typefaces
+                return;
+            }
+        }
+    }
+
+    // Priority 2: Use font families (normal flow)
     std::vector<std::shared_ptr<RSTypeface>> typefaces = fParagraph->fFontCollection->findTypefaces(
         textStyle.getFontFamilies(), textStyle.getFontStyle(), textStyle.getFontArguments());
     for (const auto& typeface : typefaces) {
@@ -684,8 +835,9 @@ void OneLineShaper::matchResolvedFonts(const TextStyle& textStyle,
         // Give fallback a clue
         // Some unresolved subblocks might be resolved with different fallback fonts
         std::vector<RunBlock> hopelessBlocks;
+        THashSet<SkTypefaceID> alreadyTriedTypefaces;
         while (!fUnresolvedBlocks.empty()) {
-            matchResolvedFontsByUnicode(textStyle, visitor, hopelessBlocks);
+            matchResolvedFontsByUnicode(textStyle, visitor, hopelessBlocks, alreadyTriedTypefaces);
         }
 
         // Return hopeless blocks back
@@ -956,8 +1108,9 @@ bool OneLineShaper::shape() {
             auto typefaceVisitor = [&](std::shared_ptr<RSTypeface> typeface) {
                 // Create one more font to try
                 RSFont font(std::move(typeface), block.fStyle.getCorrectFontSize(), 1, 0);
-                font.SetEdging(RSDrawing::FontEdging::ANTI_ALIAS);
-                font.SetHinting(RSDrawing::FontHinting::NONE);
+                font.SetEdging(block.fStyle.getFontEdging());
+                font.SetHinting(fParagraph->paragraphStyle().hintingIsOn()
+                    ? RSDrawing::FontHinting::SLIGHT : RSDrawing::FontHinting::NONE);
                 font.SetSubpixel(true);
                 font.SetBaselineSnap(false);
 #else
@@ -977,12 +1130,10 @@ bool OneLineShaper::shape() {
                 // typeface's attributes do not match the intended font style.
 #ifdef ENABLE_TEXT_ENHANCE
                 int wantedWeight = block.fStyle.getFontStyle().GetWeight();
-                bool isCustomSymbol = block.fStyle.isCustomSymbol();
-                bool fakeBold =
-                    wantedWeight >= RSFontStyle::SEMI_BOLD_WEIGHT && !isCustomSymbol &&
+                bool fakeBold = block.fStyle.isFakeBoldEnabled() &&
+                    wantedWeight >= RSFontStyle::SEMI_BOLD_WEIGHT && !block.fStyle.isCustomSymbol() &&
                     wantedWeight - font.GetTypeface()->GetFontStyle().GetWeight() >= 200;
-                bool fakeItalic =
-                    block.fStyle.getFontStyle().GetSlant() == RSFontStyle::ITALIC_SLANT &&
+                bool fakeItalic = block.fStyle.getFontStyle().GetSlant() == RSFontStyle::ITALIC_SLANT &&
                     font.GetTypeface()->GetFontStyle().GetSlant() != RSFontStyle::ITALIC_SLANT;
                 font.SetEmbolden(fakeBold);
                 font.SetSkewX(fakeItalic ? -SK_Scalar1 / 4 : 0);
@@ -1224,6 +1375,287 @@ SkUnichar OneLineShaper::getEmojiSequenceStart(SkUnicode* unicode, const char** 
 
     return -1;
 }
+
+#ifdef ENABLE_TEXT_ENHANCE
+constexpr const char* kFastPathSCFamily = "HarmonyOS Sans SC";
+constexpr const char* kFastPathFamily = "HarmonyOS Sans";
+constexpr const char* kFastPathEmojiFamily = "HMOS Color Emoji";
+
+// Resolves the fast path typefaces through the font collection, keeping the
+// style's font style and font arguments (variation axes) applied to the
+// matched typeface.
+std::shared_ptr<RSTypeface> OneLineShaper::findFastPathTypeface(
+        const std::vector<SkString>& familyNames, const TextStyle& style) {
+    auto typefaces = fParagraph->fFontCollection->findTypefaces(
+        familyNames, style.getFontStyle(), style.getFontArguments());
+    return typefaces.empty() ? nullptr : typefaces.front();
+}
+
+std::shared_ptr<RSTypeface> OneLineShaper::findFastPathTypeface(
+        const char* familyName, const TextStyle& style) {
+    std::vector<SkString> familyNames{SkString(familyName)};
+    return this->findFastPathTypeface(familyNames, style);
+}
+
+// Shapes one fast path segment (a text range of consecutive characters with the
+// same tag) without harfbuzz. The segment tag maps directly to one dedicated
+// typeface: custom -> the user-specified family (highest priority), simplified
+// chinese -> HarmonyOS Sans SC, emoji -> HMOS Color Emoji; there is no typeface
+// iteration. If that typeface does not resolve every glyph of the segment, the
+// caller falls back to harfbuzz.
+void OneLineShaper::resolveFastPathTypeface(const FastPathSegment& segment,
+                                            const TextStyle& style,
+                                            std::shared_ptr<RSTypeface>& typeface,
+                                            ScaleParam& scaleParam) {
+    FastPathTypefaces& cachedTypefaces = fFastPathTypefaces[segment.fBlock];
+    if (segment.fClass == FastPathCharClass::kEmoji) {
+        if (cachedTypefaces.fEmoji == nullptr) {
+            cachedTypefaces.fEmoji = this->findFastPathTypeface(kFastPathEmojiFamily, style);
+            if (cachedTypefaces.fEmoji != nullptr) {
+                cachedTypefaces.fEmojiScale = findCompressionConfigWithFont(cachedTypefaces.fEmoji);
+            }
+        }
+        typeface = cachedTypefaces.fEmoji;
+        scaleParam = cachedTypefaces.fEmojiScale;
+    } else if (segment.fClass == FastPathCharClass::kSimplifiedChinese) {
+        if (cachedTypefaces.fSimplifiedChineseSC == nullptr) {
+            cachedTypefaces.fSimplifiedChineseSC = this->findFastPathTypeface(kFastPathSCFamily, style);
+            if (cachedTypefaces.fSimplifiedChineseSC != nullptr) {
+                cachedTypefaces.fSimplifiedChineseSCScale =
+                    findCompressionConfigWithFont(cachedTypefaces.fSimplifiedChineseSC);
+            }
+        }
+        typeface = cachedTypefaces.fSimplifiedChineseSC;
+        scaleParam = cachedTypefaces.fSimplifiedChineseSCScale;
+    } else if (segment.fClass == FastPathCharClass::kASCIIDigits) {
+        if (cachedTypefaces.fSimplifiedChinese == nullptr) {
+            cachedTypefaces.fSimplifiedChinese = this->findFastPathTypeface(kFastPathFamily, style);
+            if (cachedTypefaces.fSimplifiedChinese != nullptr) {
+                cachedTypefaces.fSimplifiedChineseScale =
+                    findCompressionConfigWithFont(cachedTypefaces.fSimplifiedChinese);
+            }
+        }
+        typeface = cachedTypefaces.fSimplifiedChinese;
+        scaleParam = cachedTypefaces.fSimplifiedChineseScale;
+    } else {
+        if (cachedTypefaces.fCustom == nullptr) {
+            cachedTypefaces.fCustom = this->findFastPathTypeface(style.getFontFamilies(), style);
+            if (cachedTypefaces.fCustom != nullptr) {
+                cachedTypefaces.fCustomScale = findCompressionConfigWithFont(cachedTypefaces.fCustom);
+            }
+        }
+        typeface = cachedTypefaces.fCustom;
+        scaleParam = cachedTypefaces.fCustomScale;
+    }
+}
+
+bool OneLineShaper::shapeFastPath(const FastPathSegment& segment,
+                                  uint8_t bidiLevel,
+                                  SkScalar& advanceX) {
+    const Block& block = *segment.fBlock;
+    const TextStyle& style = block.fStyle;
+
+    std::shared_ptr<RSTypeface> typeface = nullptr;
+    ScaleParam scaleParam = DEFAULT_SCALE_PARAM;
+    // Todo: 由于目前主题字场景下, 同时存在下发主题字 family 和不下发(TextStyle 中的 fontFamilies)均能触发主题字应用
+    // 无法为不下发主题字 family 时特意指定 family, 故暂时写成如下形式, 只为测试 sc emoji 混排时性能
+    this->resolveFastPathTypeface(segment, style, typeface, scaleParam);
+
+    if (typeface == nullptr) {
+        return false;
+    }
+
+    RSFont font = this->createFastPathFont(typeface, style, scaleParam);
+
+    FastPathRunParams params = {
+        style.getHeightOverride() ? style.getHeight() : 0,
+        style.getHalfLeading(),
+        style.getBaselineShift() + style.getBadgeBaseLineShift(),
+        advanceX,
+    };
+    Run* run = createRunFromFont(font, fParagraph->fText, segment.fRange,
+                                 bidiLevel, params);
+
+    if (run == nullptr) {
+        return false;
+    }
+
+    fParagraph->fFontSwitches.emplace_back(segment.fRange.start, run->fFont);
+    run->fIndex = fParagraph->fRuns.size() - 1;
+
+    advanceX += run->fAdvance.fX;
+    fAdvance.fX = advanceX;
+    fAdvance.fY = std::max(fAdvance.fY, run->fAdvance.fY);
+
+    return true;
+}
+
+RSFont OneLineShaper::createFastPathFont(std::shared_ptr<RSTypeface> typeface,
+                                         const TextStyle& style,
+                                         const ScaleParam& scaleParam) {
+    RSFont font(std::move(typeface), style.getCorrectFontSize(), 1, 0);
+    font.SetEdging(style.getFontEdging());
+    font.SetHinting(fParagraph->paragraphStyle().hintingIsOn()
+        ? RSDrawing::FontHinting::SLIGHT : RSDrawing::FontHinting::NONE);
+    font.SetSubpixel(true);
+    font.SetBaselineSnap(false);
+
+    // Apply fake bold and/or italic to match the harfbuzz path
+    // (OneLineShaper.cpp:1129-1136).
+    int wantedWeight = style.getFontStyle().GetWeight();
+    bool fakeBold = style.isFakeBoldEnabled() &&
+        wantedWeight >= RSFontStyle::SEMI_BOLD_WEIGHT && !style.isCustomSymbol() &&
+        wantedWeight - font.GetTypeface()->GetFontStyle().GetWeight() >= 200;
+    bool fakeItalic = style.getFontStyle().GetSlant() == RSFontStyle::ITALIC_SLANT &&
+        font.GetTypeface()->GetFontStyle().GetSlant() != RSFontStyle::ITALIC_SLANT;
+    font.SetEmbolden(fakeBold);
+    font.SetSkewX(fakeItalic ? -SK_Scalar1 / 4 : 0);
+
+    scaleFontWithCompressionConfig(font, ScaleOP::COMPRESS, scaleParam);
+
+    return font;
+}
+
+static bool computeFastPathGlyphs(const RSFont& font, const char* textStart, size_t textLen,
+                                  skia_private::STArray<64, SkGlyphID, true>* glyphs,
+                                  skia_private::STArray<64, SkScalar, true>* widths,
+                                  SkVector* advance) {
+    size_t glyphCount = font.CountText(textStart, textLen, RSDrawing::TextEncoding::UTF8);
+    if (glyphCount <= 0) {
+        return false;
+    }
+    glyphs->push_back_n(glyphCount);
+    font.TextToGlyphs(textStart, textLen, RSDrawing::TextEncoding::UTF8,
+                      glyphs->begin(), glyphCount);
+    widths->push_back_n(glyphCount);
+    font.GetWidths(glyphs->begin(), glyphCount, widths->begin());
+
+    // Hard line breaks (\n, \r) have no glyph mapping (glyph 0). HarfBuzz shapes
+    // them via skhb_glyph_h_advance and therefore keeps the .notdef advance, so
+    // leave both the glyph and its width untouched to match that path. Any other
+    // glyph 0 means the typeface did not resolve the character.
+    const char* ptr = textStart;
+    const char* end = textStart + textLen;
+    for (size_t i = 0; i < glyphCount; ++i) {
+        SkUnichar unicode = SkUTF::NextUTF8(&ptr, end);
+        if (unicode == 0x0A || unicode == 0x0D) {
+            continue;
+        }
+        if ((*glyphs)[i] == 0) {
+            return false;
+        }
+    }
+
+    SkScalar totalAdvance = 0;
+    for (size_t i = 0; i < glyphCount; ++i) {
+        totalAdvance += (*widths)[i];
+    }
+    advance->fX = totalAdvance;
+    RSFontMetrics metrics;
+    font.GetMetrics(&metrics);
+    advance->fY = metrics.fDescent - metrics.fAscent + metrics.fLeading;
+    return true;
+}
+
+Run* OneLineShaper::createRunFromFont(const RSFont& font,
+                                      const SkString& fullText,
+                                      TextRange textRange,
+                                      uint8_t bidiLevel,
+                                      const FastPathRunParams& params) {
+    const char* textStart = fullText.c_str() + textRange.start;
+    size_t textLen = textRange.width();
+    SkASSERT(textRange.end <= fullText.size());
+    SkASSERT(bidiLevel % 2 == 0);
+
+    skia_private::STArray<64, SkGlyphID, true> glyphs;
+    skia_private::STArray<64, SkScalar, true> widths;
+    SkVector advance;
+    if (!computeFastPathGlyphs(font, textStart, textLen, &glyphs, &widths, &advance)) {
+        return nullptr;
+    }
+    size_t glyphCount = glyphs.size();
+
+    SkShaper::RunHandler::RunInfo info = {
+        font,
+        bidiLevel,
+        advance,
+        static_cast<size_t>(glyphCount),
+        SkShaper::RunHandler::Range(0, textLen)
+    };
+
+    // Construct the run in place in fRuns to avoid a make_shared<Run> plus a
+    // second copy via emplace_back (which would deep-copy the Font again).
+    fParagraph->fRuns.emplace_back(fParagraph, info, textRange.start,
+                                   params.heightMultiplier, params.useHalfLeading,
+                                   params.baselineShift, ++fUniqueRunId, params.offsetX);
+    Run* run = &fParagraph->fRuns.back();
+
+    this->fillRunGeometry(run, {glyphs, widths}, textStart, textLen, params.offsetX);
+
+    return run;
+}
+
+void OneLineShaper::fillRunGeometry(Run* run, const FastPathGlyphRun& glyphRun,
+                                    const char* textStart, size_t textLen, SkScalar offsetX) {
+    size_t glyphCount = glyphRun.glyphs.size();
+    size_t destBytes = static_cast<size_t>(run->fGlyphs.size()) * sizeof(SkGlyphID);
+    size_t srcBytes = glyphCount * sizeof(SkGlyphID);
+    if (memcpy_s(run->fGlyphs.begin(), destBytes, glyphRun.glyphs.begin(), srcBytes) != EOK) {
+        TEXT_LOGE("fillRunGeometry memcpy_s failed: glyphCount=%{public}zu "
+                  "destBytes=%{public}zu srcBytes=%{public}zu", glyphCount, destBytes, srcBytes);
+        SkASSERT(false);  // destBytes >= srcBytes by construction; failure indicates a logic bug
+    }
+
+    // Absolute positions: fPositions[i] = offsetX + sum(widths[0..i-1]), matching
+    // HarfBuzz's `advance + point` semantics (SkShaper_harfbuzz.cpp:662).
+    SkScalar relX = 0;
+    run->fPositions[0].fX = offsetX;
+    run->fPositions[0].fY = 0;
+    for (size_t i = 0; i < glyphCount; ++i) {
+        relX += glyphRun.widths[i];
+        run->fPositions[i + 1].fX = offsetX + relX;
+        run->fPositions[i + 1].fY = 0;
+    }
+
+    for (size_t i = 0; i <= glyphCount; ++i) {
+        run->fOffsets[i] = {0, 0};
+    }
+
+    calculateClusterIndexes(run, textStart, textLen);
+
+    for (size_t i = 0; i < glyphCount; ++i) {
+        run->fGlyphAdvances[i].fX = glyphRun.widths[i];
+        run->fGlyphAdvances[i].fY = 0;
+    }
+    run->fGlyphAdvances[glyphCount] = {0, 0};
+}
+
+void OneLineShaper::calculateClusterIndexes(Run* run,
+                                           const char* textStart,
+                                           size_t textLen) {
+    size_t glyphCount = run->size();
+    const char* ptr = textStart;
+    const char* end = textStart + textLen;
+
+    if (run->leftToRight()) {
+        size_t clusterPos = 0;
+        for (size_t i = 0; i < glyphCount && ptr < end; ++i) {
+            run->fClusterIndexes[i] = clusterPos;
+            SkUTF::NextUTF8(&ptr, end);
+            clusterPos = ptr - textStart;
+        }
+        run->fClusterIndexes[glyphCount] = textLen;
+    } else {
+        run->fClusterIndexes[0] = textLen;
+        size_t clusterPos = 0;
+        for (size_t i = 1; i <= glyphCount && ptr < end; ++i) {
+            SkUTF::NextUTF8(&ptr, end);
+            clusterPos = ptr - textStart;
+            run->fClusterIndexes[i] = clusterPos;
+        }
+    }
+}
+#endif
 
 }  // namespace textlayout
 }  // namespace skia

@@ -10,11 +10,67 @@
 #include "modules/skparagraph/src/Run.h"
 #include "modules/skshaper/include/SkShaper.h"
 #include "src/base/SkUTF.h"
+#include <securec.h>
 
 #ifdef ENABLE_TEXT_ENHANCE
 #include "include/FontCollection.h"
 #include "log.h"
+
+namespace {
+// Replaces oldCount elements at position pos with newCount elements from src.
+// For MEM_MOVE=true arrays only (trivially relocatable types).
+// If src is nullptr, only performs the structural resize + shift without filling.
+template <typename T>
+void replaceRangeInArray(skia_private::TArray<T, true>& arr, size_t pos, size_t oldCount, const T* src,
+    size_t newCount) {
+    SkASSERT(pos + oldCount <= static_cast<size_t>(arr.size()));
+    int oldSize = arr.size();
+    int remainingCount = oldSize - static_cast<int>(pos + oldCount);
+
+    if (newCount > oldCount) {
+        // Growing: extend first (may reallocate), then shift remaining right
+        int grow = static_cast<int>(newCount - oldCount);
+        arr.push_back_n(grow);
+        T* data = arr.begin();  // re-fetch after potential realloc
+        if (remainingCount > 0) {
+            size_t shiftBytes = static_cast<size_t>(remainingCount) * sizeof(T);
+            size_t destBytes = (static_cast<size_t>(arr.size()) - (pos + newCount)) * sizeof(T);
+            if (memmove_s(data + pos + newCount, destBytes, data + pos + oldCount, shiftBytes) != EOK) {
+                TEXT_LOGE("replaceRangeInArray memmove_s(grow) failed: pos=%{public}zu "
+                    "oldCount=%{public}zu newCount=%{public}zu", pos, oldCount, newCount);
+                SkASSERT(false);  // destBytes >= shiftBytes by construction; failure indicates a logic bug
+            }
+        }
+    } else if (newCount < oldCount) {
+        // Shrinking: shift remaining left first, then trim
+        T* data = arr.begin();
+        if (remainingCount > 0) {
+            size_t shiftBytes = static_cast<size_t>(remainingCount) * sizeof(T);
+            size_t destBytes = (static_cast<size_t>(arr.size()) - (pos + newCount)) * sizeof(T);
+            if (memmove_s(data + pos + newCount, destBytes, data + pos + oldCount, shiftBytes) != EOK) {
+                TEXT_LOGE("replaceRangeInArray memmove_s(shrink) failed: pos=%{public}zu "
+                    "oldCount=%{public}zu newCount=%{public}zu", pos, oldCount, newCount);
+                SkASSERT(false);  // destBytes >= shiftBytes by construction; failure indicates a logic bug
+            }
+        }
+        arr.resize(oldSize - static_cast<int>(oldCount - newCount));
+    }
+
+    // Fill new elements (skipped if src is nullptr)
+    if (src != nullptr && newCount > 0) {
+        T* data = arr.begin();
+        size_t fillBytes = newCount * sizeof(T);
+        size_t destBytes = (static_cast<size_t>(arr.size()) - pos) * sizeof(T);
+        if (memcpy_s(data + pos, destBytes, src, fillBytes) != EOK) {
+            TEXT_LOGE( "replaceRangeInArray memcpy_s(fill) failed: pos=%{public}zu newCount=%{public}zu",
+                pos, newCount);
+            SkASSERT(false);  // destBytes >= fillBytes by construction; failure indicates a logic bug
+        }
+    }
+}
+} // namespace
 #endif
+
 namespace skia {
 namespace textlayout {
 #ifdef ENABLE_TEXT_ENHANCE
@@ -72,21 +128,29 @@ std::string getFamilyNameFromFont(const RSFont& font)
     return typeface == nullptr ? "" : typeface->GetFamilyName();
 }
 
-const ScaleParam& findCompressionConfigWithFont(const RSFont& font)
+const ScaleParam& findCompressionConfigWithFont(const std::shared_ptr<RSTypeface>& typeface)
 {
-    auto fontCompressionStatus = getFontCompressionStatus(font);
-    if (fontCompressionStatus != FontCompressionStatus::COMPRESSED) {
+    if (typeface == nullptr) {
+        return DEFAULT_SCALE_PARAM;
+    }
+
+    if (typeface->IsCustomTypeface() && !typeface->IsThemeTypeface()) {
         return DEFAULT_SCALE_PARAM;
     }
 
     const auto& config = FontCollection::IsAdapterTextHeightEnabled() ?
         FONT_FAMILY_COMPRESSION_WITH_HEIGHT_ADAPTER_CONFIG : FONT_FAMILY_COMPRESSION_CONFIG;
-    std::string familyName = getFamilyNameFromFont(font);
+    std::string familyName = typeface->GetFamilyName();
     auto iter = config.find(familyName);
     if (iter == config.end()) {
         return DEFAULT_SCALE_PARAM;
     }
     return iter->second;
+}
+
+const ScaleParam& findCompressionConfigWithFont(const RSFont& font)
+{
+    return findCompressionConfigWithFont(font.GetTypeface());
 }
 
 void metricsIncludeFontPadding(RSFontMetrics* metrics, const RSFont& font)
@@ -223,18 +287,25 @@ Run::Run(ParagraphImpl* owner,
 
 #ifdef ENABLE_TEXT_ENHANCE
 void Run::handleAdapterHeight() {
-    RSFont decompressFont = font();
     if (fOwner && fOwner->getParagraphStyle().getFallbackLineSpacing()) {
         if (!SkScalarNearlyZero(fScaleParam.fontScale)) {
+            RSFont decompressFont = font();
             decompressFont.SetSize(font().GetSize() * TIBETAN_FALLBACKLINESPCING_HEIGHT_SCALE);
+            decompressFont.GetMetrics(&fFontMetrics);
+        } else {
+            font().GetMetrics(&fFontMetrics);
         }
-        decompressFont.GetMetrics(&fFontMetrics);
         return;
     }
 
     fFont.GetMetrics(&fFontMetrics);
-    scaleFontWithCompressionConfig(decompressFont, ScaleOP::DECOMPRESS, fScaleParam);
-    metricsIncludeFontPadding(&fFontMetrics, decompressFont);
+    if (!SkScalarNearlyZero(fScaleParam.fontScale)) {
+        RSFont decompressFont = font();
+        scaleFontWithCompressionConfig(decompressFont, ScaleOP::DECOMPRESS, fScaleParam);
+        metricsIncludeFontPadding(&fFontMetrics, decompressFont);
+    } else {
+        metricsIncludeFontPadding(&fFontMetrics, fFont);
+    }
     fCompressionBaselineShift = (fFontMetrics.fDescent - fFontMetrics.fAscent) * fScaleParam.baselineShiftScale;
 }
 
@@ -285,14 +356,18 @@ void Run::calculateMetrics() {
         calculateMetricsWithoutHeightScale();
         return;
     }
-    auto decompressFont = fFont;
-    scaleFontWithCompressionConfig(decompressFont, ScaleOP::DECOMPRESS, fScaleParam);
+    SkScalar decompressedSize = fFont.GetSize();
+    if (!SkScalarNearlyZero(fScaleParam.fontScale)) {
+        RSFont decompressFont = fFont;
+        scaleFontWithCompressionConfig(decompressFont, ScaleOP::DECOMPRESS, fScaleParam);
+        decompressedSize = decompressFont.GetSize();
+    }
     const auto fontIntrinsicHeight = fCorrectDescent - fCorrectAscent;
     if (nearlyZero(fontIntrinsicHeight)) {
         return;
     }
     SkScalar runHeight = fLineHeightStyle == LineHeightStyle::kFontSize ?
-        fHeightMultiplier * decompressFont.GetSize() : fHeightMultiplier * fontIntrinsicHeight;
+        fHeightMultiplier * decompressedSize : fHeightMultiplier * fontIntrinsicHeight;
     // If the maxLineHeight is less than 0, it is meaningless and the it is set to max of type float
     if (runHeight >= 0) {
         runHeight = std::min(std::max(runHeight, getMinLineHeight()), getMaxLineHeight());
@@ -354,6 +429,7 @@ Run::Run(const Run& run, size_t runIndex)
       fTopInGroup(run.fTopInGroup),
       fBottomInGroup(run.fBottomInGroup),
       fMaxRoundRectRadius(run.fMaxRoundRectRadius),
+      fBorderWidth(run.fBorderWidth),
       indexInLine(run.indexInLine),
       fCompressionBaselineShift(run.fCompressionBaselineShift),
       fVerticalAlignShift(run.fVerticalAlignShift),
@@ -389,10 +465,19 @@ size_t Run::findSplitClusterPos(size_t target) {
 
 // Compatible with getCoordinate RTL scenario
 size_t Run::globalClusterIndex(size_t pos) const {
-    if (leftToRight() || pos == (size_t)fGlyphs.size()) {
-        return fClusterStart + fClusterIndexes[pos];
+    // Defense-in-depth: callers may pass pos = context.pos + context.size,
+    // which can exceed fClusterIndexes.size()-1 when upstream range adjustment
+    // (adjustTextRange / getRunClipContextByRange) crossed run boundaries on
+    // combining-mark-heavy text. Clamp to avoid OOB read.
+    if (fClusterIndexes.empty()) {
+        return fClusterStart;
     }
-    return fClusterStart + fClusterIndexes[pos + 1];
+    size_t maxValid = fClusterIndexes.size() - 1;
+    size_t idx = (leftToRight() || pos == (size_t)fGlyphs.size()) ? pos : pos + 1;
+    if (idx > maxValid) {
+        idx = maxValid;
+    }
+    return fClusterStart + fClusterIndexes[idx];
 }
 
 void Run::updateSplitRunRangeInfo(Run& splitRun, size_t headIndex, size_t tailIndex) {
@@ -435,32 +520,74 @@ void Run::updateSplitRunMesureInfo(Run& splitRun, size_t startClusterPos, size_t
     splitRun.fHalfLetterspacings.push_back(fHalfLetterspacings[startClusterPos]);
 }
 
-void Run::generateSplitRun(Run& splitRun, const SplitPoint& splitPoint) {
+bool Run::generateSplitRun(Run& splitRun, const SplitPoint& splitPoint) {
     if (fGlyphData->positions.empty()) {
-        return;
+        LOGE("Failed to split run: empty glyph positions");
+        return false;
     }
-    size_t tailIndex = splitPoint.tailClusterIndex;
-    size_t headIndex = splitPoint.headClusterIndex;
+    size_t tailIndex = splitPoint.tailTextIndex;
+    size_t headIndex = splitPoint.headTextIndex;
+    if (headIndex >= tailIndex || headIndex < fTextRange.start || tailIndex > fTextRange.end) {
+        LOGE("Failed to split run: split point out of text range");
+        return false;
+    }
     updateSplitRunRangeInfo(splitRun, headIndex, tailIndex);
     size_t startClusterPos = findSplitClusterPos(headIndex - fClusterStart);
     size_t endClusterPos = findSplitClusterPos(tailIndex - fClusterStart);
     if (endClusterPos >= clusterIndexes().size() || startClusterPos >= clusterIndexes().size()) {
         LOGE("Failed to find clusterPos by binary search algorithm");
-        return;
+        return false;
     }
     updateSplitRunMesureInfo(splitRun, startClusterPos, endClusterPos);
+    return true;
 }
 
-void Run::updateCompressedRunMeasureInfo(Run& headCompressPuncRun) {
-    fGlyphs[0] = headCompressPuncRun.glyphs()[0];
-    fOffsets[0] = headCompressPuncRun.offsets()[0];
-    fGlyphAdvances[0] = headCompressPuncRun.advances()[0];
-    fPositions[1].fX = fPositions[0].fX + fGlyphAdvances[0].fX ;
+void Run::replaceCompressedGlyphs(size_t glyphStart, size_t oldCount, const Run& shapedRun) {
+    size_t newCount = shapedRun.size();       // number of glyphs from shaped run
+    size_t tail = glyphStart + oldCount;      // first index after replaced region
 
-    fGlyphData->glyphs[0] = fGlyphs[0];
-    fGlyphData->offsets[0] = fOffsets[0];
-    fGlyphData->advances[0] = fGlyphAdvances[0];
-    fGlyphData->positions[1].set(fPositions[1].fX, fPositions[1].fY);
+    // --- Save values needed before array modification ---
+    SkScalar startPosX = fPositions[glyphStart].fX;
+    SkScalar startPosY = fPositions[glyphStart].fY;
+    SkScalar oldAdvance = fPositions[tail].fX - startPosX;
+    uint32_t clusterIdx = fClusterIndexes[glyphStart];
+
+    // --- Step 1: Structural resize + shift in all 5 parallel arrays ---
+    // fGlyphs: copy shaped glyph IDs directly
+    replaceRangeInArray(fGlyphs, glyphStart, oldCount, shapedRun.fGlyphs.begin(), newCount);
+    // fOffsets: copy shaped offsets directly
+    replaceRangeInArray(fOffsets, glyphStart, oldCount, shapedRun.fOffsets.begin(), newCount);
+    // fGlyphAdvances: copy shaped advances directly
+    replaceRangeInArray(fGlyphAdvances, glyphStart, oldCount, shapedRun.fGlyphAdvances.begin(), newCount);
+    // fClusterIndexes: structural change only, fill manually below
+    replaceRangeInArray(fClusterIndexes, glyphStart, oldCount, static_cast<const uint32_t*>(nullptr), newCount);
+    // fPositions: structural change only, recalculate below
+    replaceRangeInArray(fPositions, glyphStart, oldCount, static_cast<const SkPoint*>(nullptr), newCount);
+
+    // --- Step 2: Set cluster indexes for newCount new glyphs ---
+    for (size_t i = 0; i < newCount; ++i) {
+        fClusterIndexes[glyphStart + i] = clusterIdx;
+    }
+
+    // --- Step 3: Recalculate positions for replaced glyphs ---
+    // Restore start position, then accumulate advances
+    fPositions[glyphStart].fX = startPosX;
+    fPositions[glyphStart].fY = startPosY;
+    for (size_t i = 0; i < newCount; ++i) {
+        fPositions[glyphStart + i + 1].fX =
+            fPositions[glyphStart + i].fX + fGlyphAdvances[glyphStart + i].fX;
+        fPositions[glyphStart + i + 1].fY = startPosY;
+    }
+
+    // --- Step 4: Cascade spacing to all subsequent positions (including sentinel) ---
+    SkScalar newAdvance = shapedRun.fAdvance.fX;
+    SkScalar spacing = newAdvance - oldAdvance;
+    for (size_t i = glyphStart + newCount + 1; i < fPositions.size(); ++i) {
+        fPositions[i].fX += spacing;
+    }
+
+    // --- Step 5: Update run total width ---
+    fAdvance.fX += spacing;
 }
 
 #endif
@@ -521,7 +648,7 @@ void Run::copyTo(RSTextBlobBuilder& builder,
     fFont.GetWidths(blobBuffer.glyphs, size, widths.data());
     RSXform* xform = reinterpret_cast<RSXform*>(blobBuffer.pos);
     for (size_t i = 0; i < size; ++i) {
-        float halfWidth = widths[i + pos] * 0.5f;
+        float halfWidth = widths[i] * 0.5f;
         float x = hOffset + posX(i + pos) + halfWidth + fOffsets[i + pos].x() + fTextShift;
         if (!fJustificationShifts.empty()) {
             x += fJustificationShifts[i + pos].fX;
@@ -991,6 +1118,25 @@ bool Cluster::isStartCombineBreak() const {
 
 bool Cluster::isEndCombineBreak() const {
     return fOwner->codeUnitHasProperty(fTextRange.end, SkUnicode::CodeUnitFlags::kCombine);
+}
+
+// Horizontal gap that must precede this cluster inside a line: the cluster's border
+// width when the cluster enters a border box (no in-line predecessor, or the previous
+// cluster is outside the box group), and the previous cluster's border width when this
+// is the first non-border cluster after a box.
+SkScalar Cluster::borderGapBefore(const Cluster* prev) const {
+    if (prev == nullptr) {
+        return hasBorder() ? fBorderWidth : 0.0f;
+    }
+    if (hasBorder() && (!prev->hasBorder() || prev->fBorderSegmentId != fBorderSegmentId)) {
+        // Entering a new box; when the previous cluster ends a different box, the boundary
+        // carries both the old box's exit w and the new box's entry w.
+        return prev->hasBorder() ? prev->fBorderWidth + fBorderWidth : fBorderWidth;
+    }
+    if (!hasBorder() && prev->hasBorder()) {
+        return prev->fBorderWidth;
+    }
+    return 0.0f;
 }
 #endif
 }  // namespace textlayout
