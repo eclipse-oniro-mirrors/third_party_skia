@@ -19,6 +19,7 @@ namespace skia {
 namespace textlayout {
 uint32_t TextGlobalConfig::bundleApiVersion_{0};
 std::atomic<bool> TextGlobalConfig::undefinedGlyphDisplayTofu_{false};
+std::atomic<bool> TextGlobalConfig::accurateHyphenWidthEnabled_{false};
 
 constexpr uint32_t UNDEFINED_GLYPH_USE_TOFU = 1;
 
@@ -35,6 +36,11 @@ void TextGlobalConfig::SetUndefinedGlyphDisplay(uint32_t undefinedGlyphDisplay)
 bool TextGlobalConfig::UndefinedGlyphDisplayUseTofu(const std::string& family)
 {
     return undefinedGlyphDisplayTofu_.load() && family == NOTDEF_FAMILY;
+};
+
+bool TextGlobalConfig::IsAccurateHyphenWidthEnabled()
+{
+    return accurateHyphenWidthEnabled_.load();
 };
 } // namespace textlayout
 } // namespace skia

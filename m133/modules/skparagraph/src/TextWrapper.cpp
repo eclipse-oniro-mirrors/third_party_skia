@@ -12,6 +12,7 @@
 #include "include/DartTypes.h"
 #include "log.h"
 #include "modules/skparagraph/include/Hyphenator.h"
+#include "modules/skparagraph/include/TextGlobalConfig.h"
 #include "modules/skparagraph/src/TextTabAlign.h"
 #include "TextParameter.h"
 #include "src/base/SkUTF.h"
@@ -502,10 +503,16 @@ size_t TextWrapper::tryBreakWord(Cluster *startCluster, Cluster *endOfClusters,
             endPos = next->textRange().end;
         }
     }
-    // get the hyphen cluster and its width, and the hyphen style is same as the last cluster
+    // The hyphen style is the same as the last cluster before break, so use its font
+    // to measure the hyphen width when the accurate hyphen width metadata is enabled;
+    // otherwise fall back to using the end position cluster height as an estimate for
+    // the reserved hyphen width (hyphen may not be shaped at this point. End pos may
+    // be non-drawable, so prefer previous glyph before break)
     auto mappedEnd = owner->fClustersIndexFromCodeUnit[endPos];
-    Cluster endCluster = owner->cluster(mappedEnd > 0 ? mappedEnd - 1 : 0);
-    auto len = widthBeforeCluster + getUnicodeWidth(endCluster.font(), HYPHEN_UNI_CHAR);
+    Cluster& endCluster = owner->cluster(mappedEnd > 0 ? mappedEnd - 1 : 0);
+    SkScalar hyphenWidth = TextGlobalConfig::IsAccurateHyphenWidthEnabled() ?
+        getUnicodeWidth(endCluster.font(), HYPHEN_UNI_CHAR) : endCluster.height();
+    auto len = widthBeforeCluster + hyphenWidth;
     // ToDo: We can stop here based on hyhpenation frequency setting
     // but there is no need to proceed with hyphenation if we don't have space for even hyphen
     if (std::isnan(len) || len >= maxWidth) {

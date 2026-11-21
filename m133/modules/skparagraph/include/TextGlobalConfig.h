@@ -35,13 +35,21 @@ public:
         bundleApiVersion_ = targetVersion;
     }
 
+    static void SetAccurateHyphenWidthEnabled(bool accurateHyphenWidthEnabled)
+    {
+        accurateHyphenWidthEnabled_.store(accurateHyphenWidthEnabled);
+    }
+
     static void SetUndefinedGlyphDisplay(uint32_t undefinedGlyphDisplay);
 
     static bool UndefinedGlyphDisplayUseTofu(const std::string& family = NOTDEF_FAMILY);
 
+    static bool IsAccurateHyphenWidthEnabled();
+
 private:
     static uint32_t bundleApiVersion_;
     static std::atomic<bool> undefinedGlyphDisplayTofu_;
+    static std::atomic<bool> accurateHyphenWidthEnabled_;
 };
 } // namespace textlayout
 } // namespace skia
