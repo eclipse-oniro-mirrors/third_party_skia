@@ -1002,36 +1002,6 @@ std::vector<SkScalar> TextWrapper::generateBalancedLayoutWidths() {
     return balancedWidths;
 }
 
-std::vector<uint8_t> TextWrapper::findBreakPositions(Cluster* startCluster,
-                                                     Cluster* endOfClusters,
-                                                     SkScalar widthBeforeCluster,
-                                                     SkScalar maxWidth) {
-    auto startPos = startCluster->textRange().start;
-    auto endPos = startPos;
-    auto owner = startCluster->getOwner();
-    for (auto next = startCluster + 1; next < endOfClusters; next++) {
-        // find the end boundary of current word (hard/soft/whitespace break)
-        if (next->isWhitespaceBreak() || next->isHardBreak()) {
-            break;
-        }
-        endPos = next->textRange().end;
-    }
-
-    // Using end position cluster height as an estimate for reserved hyphen width
-    // hyphen may not be shaped at this point. End pos may be non-drawable, so prefer
-    // previous glyph before break
-    auto mappedEnd = owner->fClustersIndexFromCodeUnit[endPos];
-    auto len = widthBeforeCluster + owner->cluster(mappedEnd > 0 ? mappedEnd - 1 : 0).height();
-    // ToDo: We can stop here based on hyhpenation frequency setting
-    // but there is no need to proceed with hyphenation if we don't have space for even hyphen
-    if (std::isnan(len) || len >= maxWidth) {
-        return std::vector<uint8_t>{};
-    }
-
-    auto locale = owner->paragraphStyle().getTextStyle().getLocale();
-    return Hyphenator::getInstance().findBreakPositions(locale, owner->fText, startPos, endPos);
-}
-
 void TextWrapper::pushToWordStretches() {
     fWordStretches.push_back(fClusters);
     fWordWidthGroups.push_back(fClusters.width());
