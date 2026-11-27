@@ -205,9 +205,6 @@ ParagraphImpl::ParagraphImpl(const SkString& text,
         , fTrailingSpaces(0)
 {
     SkASSERT(fUnicode);
-#ifdef ENABLE_TEXT_ENHANCE
-    this->detectTabCharacter();
-#endif
 }
 
 ParagraphImpl::ParagraphImpl(const std::u16string& utf16text,
@@ -225,9 +222,6 @@ ParagraphImpl::ParagraphImpl(const std::u16string& utf16text,
 {
     SkASSERT(fUnicode);
     fText =  SkUnicode::convertUtf16ToUtf8(utf16text);
-#ifdef ENABLE_TEXT_ENHANCE
-    this->detectTabCharacter();
-#endif
 }
 
 ParagraphImpl::~ParagraphImpl() = default;
@@ -3440,9 +3434,6 @@ void ParagraphImpl::copyProperties(const ParagraphImpl& source) {
     // layout, pristine before the first one); the cropped copy re-indexes from them, so
     // they have to travel with the text
     fTabCodeUnitOffsets = source.fTabCodeUnitOffsets;
-#ifdef ENABLE_TEXT_ENHANCE
-    fHasTabCharacter = source.fHasTabCharacter;
-#endif
     fTextStyles = source.fTextStyles;
     fPlaceholders = source.fPlaceholders;
     fParagraphStyle = source.fParagraphStyle;
@@ -3517,17 +3508,6 @@ void ParagraphImpl::initUnicodeText() {
     this->fUnicodeText = convertUtf8ToUnicode(fText);
 }
 
-void ParagraphImpl::detectTabCharacter()
-{
-    fHasTabCharacter = false;
-    for (size_t i = 0; i < fText.size(); ++i) {
-        if (fText[i] == '\t') {
-            fHasTabCharacter = true;
-            return;
-        }
-    }
-}
-
 // Currently, only support to generate text and text shadow paint regions.
 // Can't accurately calculate the paint region of italic fonts(including fake italic).
 SkIRect ParagraphImpl::generatePaintRegion(SkScalar x, SkScalar y) {
@@ -3579,7 +3559,6 @@ std::unique_ptr<Paragraph> ParagraphImpl::CloneSelf()
     paragraph->fText = this->fText;
     paragraph->fTabCodeUnitOffsets = this->fTabCodeUnitOffsets;
 #ifdef ENABLE_TEXT_ENHANCE
-    paragraph->fHasTabCharacter = this->fHasTabCharacter;
     paragraph->fHasBorderClusters = this->fHasBorderClusters;
 #endif
 

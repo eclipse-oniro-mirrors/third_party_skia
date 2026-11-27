@@ -382,7 +382,6 @@ public:
     SkScalar clusterUsingAutoSpaceWidth(const Cluster& cluster) const;
     const SkString& getText() const { return fText; }
 #ifdef ENABLE_TEXT_ENHANCE
-    bool hasTabCharacter() const { return fHasTabCharacter; }
     bool hasBorderClusters() const { return fHasBorderClusters; }
 #endif
     void includeFontPadding(bool isFirstLine,
@@ -508,7 +507,6 @@ public:
     void collectTabCodeUnitOffsets(bool replaceTabs);
 #ifdef ENABLE_TEXT_ENHANCE
     void processCodeUnitsWithEnhancements();
-    void detectTabCharacter();
     // Applies the same text crop (SkString::remove) to the collected tab offsets, so that
     // createCroppedCopy() keeps them in sync with the cropped text.
     void removeTabCodeUnitOffsets(size_t offset, size_t length);
@@ -726,7 +724,6 @@ private:
     // original characters first, so the layout results stay reproducible.
     std::vector<TextIndex> fTabCodeUnitOffsets;
 #ifdef ENABLE_TEXT_ENHANCE
-    bool fHasTabCharacter{false};
     bool fHasBorderClusters{false};
 #endif
 
