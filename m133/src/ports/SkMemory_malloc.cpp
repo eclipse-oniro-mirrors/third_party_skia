@@ -63,6 +63,22 @@ void sk_abort_no_print() {
 #endif
 }
 
+// OHOS extension: storage for the fatal collection-bounds dump hook (see
+// SkAssert.h). The hook is installed once, during static initialization
+// (before any worker thread exists), so a plain pointer read on the fatal
+// path is safe.
+static SkFatalCollectionDump gSkFatalCollectionDump = nullptr;
+
+void SkInstallFatalCollectionDump(SkFatalCollectionDump handler) {
+    gSkFatalCollectionDump = handler;
+}
+
+void sk_on_collection_bounds_failure(size_t index, size_t size) {
+    if (gSkFatalCollectionDump != nullptr) {
+        gSkFatalCollectionDump(index, size);
+    }
+}
+
 void sk_out_of_memory(void) {
     SkDEBUGFAIL("sk_out_of_memory");
 #if defined(SK_BUILD_FOR_AFL_FUZZ)

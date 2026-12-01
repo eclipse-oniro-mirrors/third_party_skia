@@ -27,6 +27,7 @@
 #endif
 #include "modules/skparagraph/include/TextShadow.h"
 #include "modules/skparagraph/include/TextStyle.h"
+#include "modules/skparagraph/src/ParagraphCrashDump.h"
 #include "modules/skparagraph/src/Run.h"
 #include "modules/skparagraph/src/TextLine.h"
 #include "modules/skunicode/include/SkUnicode.h"
@@ -460,6 +461,18 @@ public:
     }
     Run& run(RunIndex runIndex) {
         SkASSERT(runIndex < SkToSizeT(fRuns.size()));
+#ifdef ENABLE_TEXT_ENHANCE
+        if (runIndex >= static_cast<size_t>(fRuns.size())) {
+            // OHOS: dump the paragraph state before the bounds trap. The dump
+            // returns normally; the trap itself still happens right below in
+            // fRuns[runIndex] (sk_collection_check_bounds), so the crash
+            // semantics are unchanged. Covers callers that reach run()
+            // outside any ParagraphScope (e.g. TextLine handed out by
+            // GetTextLines and used directly).
+            crashdump::ReportFatalBounds("ParagraphImpl::run", runIndex,
+                                         static_cast<size_t>(fRuns.size()), this);
+        }
+#endif
         return fRuns[runIndex];
     }
 

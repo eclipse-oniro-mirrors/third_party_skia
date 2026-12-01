@@ -50,6 +50,19 @@
 */
 [[noreturn]] SK_API extern void sk_abort_no_print(void);
 
+/** OHOS extension: fatal collection-bounds dump hook.
+    sk_on_collection_bounds_failure() runs on the fatal path of
+    sk_collection_check_bounds() (i.e. every SkTArray/SkSpan/SkTDArray
+    operator[] index failure), right before the process traps. It executes
+    in normal (non-signal) code context, but the process is about to die:
+    a handler must be cheap, must not throw, and must tolerate re-entrancy
+    (the default no-op handler keeps upstream crash behavior).
+    Install a handler with SkInstallFatalCollectionDump(); the storage is
+    zero-initialized, so installing during static initialization is safe. */
+using SkFatalCollectionDump = void (*)(size_t index, size_t size);
+SK_API void SkInstallFatalCollectionDump(SkFatalCollectionDump handler);
+SK_API void sk_on_collection_bounds_failure(size_t index, size_t size);
+
 #if defined(SK_BUILD_FOR_GOOGLE3)
     void SkDebugfForDumpStackTrace(const char* data, void* unused);
     namespace base {
@@ -146,6 +159,10 @@ template <typename T> SK_API inline T sk_collection_check_bounds(T i, T size) {
     }
 
     SK_UNLIKELY {
+        // OHOS: give the crashing module (e.g. skparagraph) one chance to dump
+        // its state before the trap. No-op unless a handler was installed;
+        // crash semantics (trap/abort below) are unchanged.
+        sk_on_collection_bounds_failure(static_cast<size_t>(i), static_cast<size_t>(size));
         #if defined(SK_DEBUG)
             sk_print_index_out_of_bounds(static_cast<size_t>(i), static_cast<size_t>(size));
         #else
