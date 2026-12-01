@@ -216,17 +216,20 @@ SkScalar TextLineJustify::calculateClusterShift(
 }
 
 void TextLineJustify::justifyShiftCluster(const SkScalar maxWidth,
+                                          SkScalar textLen,
                                           SkScalar ideographicMaxLen,
                                           size_t prevClusterNotSpaceCount,
                                           ClusterLevelsIndices& clusterLevels) {
-    // Border gaps are materialized into fAutoSpacings and counted in the line width
-    // (fAdvance.fX, which also carries the hyphen run advance). Only the space left
-    // beyond that gap-inclusive width may be distributed; the raw cluster sum used
-    // here before would treat the materialized gaps as free space and stretch them.
+    SkScalar occupiedWidth = std::max(textLen, textLineRef.widthWithoutEllipsis());
+    if (textLineRef.getBreakWithHyphen()) {
+        // The hyphen advance is included in widthWithoutEllipsis; when textLen carries
+        // the base instead, reserve the hyphen explicitly so it is never stretched.
+        occupiedWidth = std::max(occupiedWidth, textLen + textLineRef.fHyphenRun->fAdvanceX());
+    }
     // A line whose trailing gap pushes it past maxWidth yields a negative base: clamp
     // it to zero so justify degrades to no stretching and the shift verification
     // below holds instead of aborting debug builds.
-    SkScalar allocatedWidth = std::max(0.0f, maxWidth - textLineRef.widthWithoutEllipsis() -
+    SkScalar allocatedWidth = std::max(0.0f, maxWidth - occupiedWidth -
                               (textLineRef.ellipsis() ? textLineRef.ellipsis()->fAdvanceX() : 0));
     const SkScalar verifyShift = allocatedWidth;
     // Allocate offsets for each level
@@ -310,7 +313,7 @@ bool TextLineJustify::justify(SkScalar maxWidth)
         textLineRef.justifyUpdateRtlWidth(maxWidth, textLen);
         return false;
     }
-    justifyShiftCluster(maxWidth, ideographicMaxLen, prevClusterNotSpaceCount, clusterLevels);
+    justifyShiftCluster(maxWidth, textLen, ideographicMaxLen, prevClusterNotSpaceCount, clusterLevels);
     return true;
 }
 

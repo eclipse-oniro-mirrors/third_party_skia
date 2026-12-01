@@ -88,6 +88,7 @@ private:
                                    ClusterIndex index,
                                    const ClusterLevelsIndices& clusterLevels);
     void justifyShiftCluster(const SkScalar maxWidth,
+                             SkScalar textLen,
                              SkScalar ideographicMaxLen,
                              size_t prevClusterNotSpaceCount,
                              ClusterLevelsIndices& clusterLevels);
