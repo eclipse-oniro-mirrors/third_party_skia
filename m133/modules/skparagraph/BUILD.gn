@@ -103,6 +103,7 @@ ohos_static_library("skia_paragraph_ohos_new") {
     "$skia_modules_root/skparagraph/src/OneLineShaper.cpp",
     "$skia_modules_root/skparagraph/src/ParagraphBuilderImpl.cpp",
     "$skia_modules_root/skparagraph/src/ParagraphCache.cpp",
+    "$skia_modules_root/skparagraph/src/ParagraphCrashDump.cpp",
     "$skia_modules_root/skparagraph/src/ParagraphImpl.cpp",
     "$skia_modules_root/skparagraph/src/ParagraphLineFetcherImpl.cpp",
     "$skia_modules_root/skparagraph/src/ParagraphPainterImpl.cpp",
