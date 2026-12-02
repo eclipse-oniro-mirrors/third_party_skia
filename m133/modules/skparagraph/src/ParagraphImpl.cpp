@@ -1270,10 +1270,6 @@ bool ParagraphImpl::computeCodeUnitProperties() {
         return false;
     }
 
-    // Restore the tabs that a previous indexing pass substituted with spaces, so that this
-    // pass starts from the original text and the tabulation flags are derived once again
-    this->restoreTabCodeUnits();
-
     // Get bidi regions
     auto textDirection = fParagraphStyle.getTextDirection() == TextDirection::kLtr
                               ? SkUnicode::TextDirection::kLTR
@@ -1284,17 +1280,12 @@ bool ParagraphImpl::computeCodeUnitProperties() {
 
     // Collect all spaces and some extra information
     // (and also substitute \t with a space while we are at it)
-    bool replaceTabs = this->paragraphStyle().getReplaceTabCharacters();
     if (!fUnicode->computeCodeUnitFlags(&fText[0],
                                         fText.size(),
-                                        replaceTabs,
+                                        this->paragraphStyle().getReplaceTabCharacters(),
                                         &fCodeUnitProperties)) {
         return false;
     }
-
-    // Collect the offsets of the tabs that were substituted in this pass, so that any later
-    // re-indexing can restore them first
-    this->collectTabCodeUnitOffsets(replaceTabs);
 
     // Get some information about trailing spaces / hard line breaks
     fTrailingSpaces = fText.size();
@@ -1324,6 +1315,7 @@ bool ParagraphImpl::computeCodeUnitProperties() {
 }
 #endif
 
+#ifdef ENABLE_TEXT_ENHANCE
 // Writes the '\t' characters back that an earlier indexing pass substituted with spaces
 // (SkUnicode::computeCodeUnitFlags performs the substitution in place). This lets every
 // re-indexing pass start from the original text, so the kTabulation flags - the only tab
@@ -1358,6 +1350,7 @@ void ParagraphImpl::collectTabCodeUnitOffsets(bool replaceTabs) {
         }
     }
 }
+#endif
 
 static bool is_ascii_7bit_space(int c) {
     SkASSERT(c >= 0 && c <= 127);
@@ -3430,10 +3423,9 @@ size_t ParagraphImpl::prefixByteCountUntilChar(size_t index) {
 
 void ParagraphImpl::copyProperties(const ParagraphImpl& source) {
     fText = source.fText;
-    // The tab offsets refer to the text exactly as it is right now (substituted after a
-    // layout, pristine before the first one); the cropped copy re-indexes from them, so
-    // they have to travel with the text
+#ifdef ENABLE_TEXT_ENHANCE
     fTabCodeUnitOffsets = source.fTabCodeUnitOffsets;
+#endif
     fTextStyles = source.fTextStyles;
     fPlaceholders = source.fPlaceholders;
     fParagraphStyle = source.fParagraphStyle;
@@ -3465,7 +3457,9 @@ std::unique_ptr<Paragraph> ParagraphImpl::createCroppedCopy(size_t startIndex, s
     // When startIndex=3 and count=3, crop the generated string str3 to "456"
     TextRange firstDeleteRange(0, validStart);
     paragraph->fText.remove(0, validStart);
+#ifdef ENABLE_TEXT_ENHANCE
     paragraph->removeTabCodeUnitOffsets(0, validStart);
+#endif
     paragraph->resetTextStyleRange(firstDeleteRange);
     paragraph->resetPlaceholderRange(firstDeleteRange);
 
@@ -3477,13 +3471,16 @@ std::unique_ptr<Paragraph> ParagraphImpl::createCroppedCopy(size_t startIndex, s
         auto invalidEnd = paragraph->fText.size();
         TextRange secodeDeleteRange(invalidStart, invalidEnd);
         paragraph->fText.remove(invalidStart, invalidEnd - invalidStart);
+#ifdef ENABLE_TEXT_ENHANCE
         paragraph->removeTabCodeUnitOffsets(invalidStart, invalidEnd - invalidStart);
+#endif
         paragraph->resetTextStyleRange(secodeDeleteRange);
         paragraph->resetPlaceholderRange(secodeDeleteRange);
     }
     return paragraph;
 }
 
+#ifdef ENABLE_TEXT_ENHANCE
 // Keeps the collected tab offsets in sync with the text crops that createCroppedCopy()
 // applies (SkString::remove): the offsets inside the removed range are dropped and the
 // ones after it are shifted left.
@@ -3503,6 +3500,7 @@ void ParagraphImpl::removeTabCodeUnitOffsets(size_t offset, size_t length) {
         }
     }
 }
+#endif
 
 void ParagraphImpl::initUnicodeText() {
     this->fUnicodeText = convertUtf8ToUnicode(fText);
@@ -3557,8 +3555,8 @@ std::unique_ptr<Paragraph> ParagraphImpl::CloneSelf()
     paragraph->fTextStyles = this->fTextStyles;
     paragraph->fPlaceholders = this->fPlaceholders;
     paragraph->fText = this->fText;
-    paragraph->fTabCodeUnitOffsets = this->fTabCodeUnitOffsets;
 #ifdef ENABLE_TEXT_ENHANCE
+    paragraph->fTabCodeUnitOffsets = this->fTabCodeUnitOffsets;
     paragraph->fHasBorderClusters = this->fHasBorderClusters;
 #endif
 

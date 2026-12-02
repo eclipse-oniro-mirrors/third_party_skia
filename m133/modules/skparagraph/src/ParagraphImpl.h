@@ -496,6 +496,8 @@ public:
     void resolveStrut();
 
     bool computeCodeUnitProperties();
+#ifdef ENABLE_TEXT_ENHANCE
+    void processCodeUnitsWithEnhancements();
     // Writes the '\t' characters back that an earlier indexing pass substituted with spaces,
     // so that a re-indexing pass starts from the original text and the tabulation flags are
     // derived once again.
@@ -505,8 +507,6 @@ public:
     // before any later re-indexing. replaceTabs is the flag that pass gave SkUnicode - the
     // exact condition that allowed the substitution, not just the style getter.
     void collectTabCodeUnitOffsets(bool replaceTabs);
-#ifdef ENABLE_TEXT_ENHANCE
-    void processCodeUnitsWithEnhancements();
     // Applies the same text crop (SkString::remove) to the collected tab offsets, so that
     // createCroppedCopy() keeps them in sync with the cropped text.
     void removeTabCodeUnitOffsets(size_t offset, size_t length);
@@ -718,12 +718,12 @@ private:
     skia_private::TArray<Block, true> fTextStyles; // TODO: take out only the font stuff
     skia_private::TArray<Placeholder, true> fPlaceholders;
     SkString fText;
+#ifdef ENABLE_TEXT_ENHANCE
     // Code unit offsets of the '\t' characters that the latest computeCodeUnitProperties()
     // pass substituted with spaces (empty when nothing was substituted). fText itself stays
     // substituted for shaping; the offsets allow any later re-indexing pass to restore the
     // original characters first, so the layout results stay reproducible.
     std::vector<TextIndex> fTabCodeUnitOffsets;
-#ifdef ENABLE_TEXT_ENHANCE
     bool fHasBorderClusters{false};
 #endif
 
