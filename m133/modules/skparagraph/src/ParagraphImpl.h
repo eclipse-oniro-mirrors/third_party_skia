@@ -27,7 +27,9 @@
 #endif
 #include "modules/skparagraph/include/TextShadow.h"
 #include "modules/skparagraph/include/TextStyle.h"
+#ifdef ENABLE_TEXT_ENHANCE
 #include "modules/skparagraph/src/ParagraphCrashDump.h"
+#endif
 #include "modules/skparagraph/src/Run.h"
 #include "modules/skparagraph/src/TextLine.h"
 #include "modules/skunicode/include/SkUnicode.h"

@@ -19,9 +19,9 @@
 // markers at the public entry points and the run()/cluster()/block()
 // prechecks; everything on the fatal path lives here.
 
-#include "modules/skparagraph/src/ParagraphCrashDump.h"
-
 #ifdef ENABLE_TEXT_ENHANCE
+
+#include "modules/skparagraph/src/ParagraphCrashDump.h"
 
 #include <atomic>
 #include <cstddef>
