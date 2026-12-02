@@ -44,12 +44,15 @@ namespace textlayout {
 // The hook installed below (SkInstallFatalCollectionDump) lets skparagraph
 // dump the state of the paragraph being processed right before the trap, so
 // hilog around the crash carries enough data to reproduce the failure:
-// text digest, run/cluster/block tables, counts and state-machine phase.
+// text digest, run/cluster/block tables (runs carry the font matching
+// result: family name + glyph IDs), counts and state-machine phase.
 //
 // Constraints for this code (fatal path, process about to die):
 //  - re-entrancy suppressed (a second trap while dumping must not recurse);
 //  - only fixed stack buffers + snprintf are used (no ostringstream /
-//    std::string, nothing that depends on further allocation);
+//    std::string of our own, nothing that depends on further allocation;
+//    the per-run family name lookup is the one deliberate exception —
+//    best effort, the trap ends the process anyway);
 //  - reads of paragraph data are best effort: if the data itself is corrupt
 //    the dump may die too, which is acceptable (faultlogger still captures
 //    the original SIGILL stack).
@@ -87,9 +90,9 @@ std::atomic<bool>& Dumping() {
     return dumping;
 }
 
-constexpr size_t kTextPreviewBytes = 48;    // escaped text preview length
 constexpr size_t kTextDigestBytes = 4096;   // digest window (whole short texts)
 constexpr int kMaxDumpedRuns = 16;          // run table cap
+constexpr size_t kMaxDumpedGlyphIds = 16;   // glyph id list cap per run
 constexpr int kMaxDumpedBlocks = 16;        // block table cap
 constexpr int kMaxDumpedLines = 8;          // line table cap
 constexpr int kMaxDumpedTailClusters = 4;   // last clusters (runIndex source)
@@ -108,8 +111,8 @@ const char* StateName(InternalState state) {
 }
 
 // FNV-1a over (at most) the first kTextDigestBytes bytes: correlates dumps
-// of the same text without printing it in full (privacy: raw text is only
-// shown as the short escaped preview above).
+// of the same text without printing it (privacy: the raw text never appears
+// in the dump; the per-run font matching results below stand in for it).
 uint32_t TextDigest(const char* text, size_t length) {
     uint32_t hash = 2166136261u;
     size_t limit = length < kTextDigestBytes ? length : kTextDigestBytes;
@@ -119,46 +122,28 @@ uint32_t TextDigest(const char* text, size_t length) {
     return hash;
 }
 
-// Escapes the first kTextPreviewBytes bytes of text into out (NUL
-// terminated). Returns the number of bytes written (excluding the NUL).
-size_t EscapeTextPreview(const char* text, size_t length, char* out, size_t outSize) {
+// Renders the first kMaxDumpedGlyphIds shaped glyph IDs of the run as a
+// space separated list (with "..." when truncated) into out (NUL
+// terminated). Together with the run's family name this is the font
+// matching result: the typeface the shaper resolved the run's text to and
+// the glyph IDs it produced for it.
+void FormatGlyphIds(const Run& run, char* out, size_t outSize) {
     size_t written = 0;
-    size_t limit = length < kTextPreviewBytes ? length : kTextPreviewBytes;
+    out[0] = '\0';
+    const auto glyphs = run.glyphs();
+    size_t limit = glyphs.size() < kMaxDumpedGlyphIds ? glyphs.size() : kMaxDumpedGlyphIds;
     for (size_t i = 0; i < limit; ++i) {
-        char c = text[i];
-        char seq[8];
-        size_t seqLen = 0;
-        switch (c) {
-            case '\n': seq[0] = '\\'; seq[1] = 'n'; seqLen = 2; break;
-            case '\r': seq[0] = '\\'; seq[1] = 'r'; seqLen = 2; break;
-            case '\t': seq[0] = '\\'; seq[1] = 't'; seqLen = 2; break;
-            case '\\': seq[0] = '\\'; seq[1] = '\\'; seqLen = 2; break;
-            case '"':  seq[0] = '\\'; seq[1] = '"'; seqLen = 2; break;
-            default:
-                if (c >= 0x20 && static_cast<unsigned char>(c) < 0x7F) {
-                    seq[0] = c;
-                    seqLen = 1;
-                } else {
-                    (void)snprintf(seq, sizeof(seq), "\\x%02X",
-                                   static_cast<unsigned>(static_cast<unsigned char>(c)));
-                    seqLen = 4;
-                }
-                break;
+        const int n = snprintf(out + written, outSize - written,
+                               i + 1 < limit ? "%u " : "%u",
+                               static_cast<unsigned>(glyphs[i]));
+        if (n <= 0 || static_cast<size_t>(n) >= outSize - written) {
+            return;  // failed or truncated: keep what already fits
         }
-        if (written + seqLen + 4 > outSize) {  // keep room for "..." + NUL
-            break;
-        }
-        for (size_t j = 0; j < seqLen; ++j) {
-            out[written++] = seq[j];
-        }
+        written += static_cast<size_t>(n);
     }
-    if (length > limit) {
-        out[written++] = '.';
-        out[written++] = '.';
-        out[written++] = '.';
+    if (glyphs.size() > limit) {
+        (void)snprintf(out + written, outSize - written, " ...");
     }
-    out[written] = '\0';
-    return written;
 }
 
 // One dump line, two channels: hilog (ERROR level, tag "Text", persisted by
@@ -177,12 +162,10 @@ void DumpParagraph(ParagraphImpl& paragraph) {
     char line[kLineSize];
 
     const auto text = paragraph.text();
-    char preview[kTextPreviewBytes * 4 + 4];
-    (void)EscapeTextPreview(text.data(), text.size(), preview, sizeof(preview));
     (void)snprintf(line, sizeof(line),
-                   "[TextCrash] paragraph=%p state=%s textLen=%zu digest=0x%08x preview=\"%s\"",
+                   "[TextCrash] paragraph=%p state=%s textLen=%zu digest=0x%08x",
                    static_cast<const void*>(&paragraph), StateName(paragraph.state()),
-                   text.size(), TextDigest(text.data(), text.size()), preview);
+                   text.size(), TextDigest(text.data(), text.size()));
     Emit(line);
 
     const auto& style = paragraph.paragraphStyle();
@@ -207,16 +190,26 @@ void DumpParagraph(ParagraphImpl& paragraph) {
     Emit(line);
 
     // Run table: text/cluster ranges reveal a runIndex that fell off the end
-    // (e.g. a stale cluster->runIndex after fRuns was rebuilt).
+    // (e.g. a stale cluster->runIndex after fRuns was rebuilt). family and
+    // glyphIds are the font matching result for the run's text: the family
+    // the shaper resolved it to and the glyph IDs it produced. GetFamilyName
+    // allocates (std::string) — the one deliberate exception to the
+    // no-allocation constraint, best effort like every paragraph read here.
     for (size_t i = 0; i < runs.size() && i < static_cast<size_t>(kMaxDumpedRuns); ++i) {
         const Run& run = runs[i];
+        const auto typeface = run.font().GetTypeface();
+        char glyphIds[kMaxDumpedGlyphIds * 6 + 8];  // "65535 " per id + "..." + NUL
+        FormatGlyphIds(run, glyphIds, sizeof(glyphIds));
         (void)snprintf(line, sizeof(line),
                        "[TextCrash] run[%zu/%zu]: text[%zu-%zu) cluster[%zu-%zu) glyphs=%zu "
-                       "ltr=%d placeholder=%d ellipsis=%d",
+                       "family=%.64s glyphIds=[%s] ltr=%d placeholder=%d ellipsis=%d",
                        i, runs.size(),
                        run.textRange().start, run.textRange().end,
                        run.clusterRange().start, run.clusterRange().end,
-                       run.size(), static_cast<int>(run.leftToRight()),
+                       run.size(),
+                       typeface ? typeface->GetFamilyName().c_str() : "null",
+                       glyphIds,
+                       static_cast<int>(run.leftToRight()),
                        static_cast<int>(run.isPlaceholder()), static_cast<int>(run.isEllipsis()));
         Emit(line);
     }

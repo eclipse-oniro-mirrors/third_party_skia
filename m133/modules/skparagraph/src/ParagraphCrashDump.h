@@ -28,8 +28,9 @@
 // while a paragraph is being processed (tracked by ParagraphScope, installed
 // at every ParagraphImpl public entry point), its state is dumped to hilog
 // and stderr, so the fault log around the crash carries the data needed to
-// reproduce the failure: text digest + preview, run/cluster/block tables,
-// counts and the internal state-machine phase.
+// reproduce the failure: text digest, run/cluster/block tables (runs carry
+// the font matching result: family name + glyph IDs), counts and the
+// internal state-machine phase.
 //
 // Cost on the happy path: one predictable compare+branch in the hot
 // accessors plus a pointer store per public entry point.
