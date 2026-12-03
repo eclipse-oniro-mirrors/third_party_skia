@@ -19,6 +19,10 @@
 #include "src/utils/rescaler_utils.h"
 #include "src/utils/utils.h"
 
+#if defined(WEBP_HAVE_NEON)
+#include <arm_neon.h>
+#endif
+
 //------------------------------------------------------------------------------
 
 int WebPRescalerInit(WebPRescaler* const rescaler,
@@ -135,9 +139,20 @@ int WebPRescalerImport(WebPRescaler* const rescaler, int num_lines,
     }
     WebPRescalerImportRow(rescaler, src);
     if (!rescaler->y_expand) {    // Accumulate the contribution of the new row.
-      int x;
-      for (x = 0; x < rescaler->num_channels * rescaler->dst_width; ++x) {
-        rescaler->irow[x] += rescaler->frow[x];
+      int count = rescaler->num_channels * rescaler->dst_width;
+      uint32_t* irow = rescaler->irow;
+      const uint32_t* frow = rescaler->frow;
+      int x = 0;
+      #if defined(WEBP_HAVE_NEON)
+        for (; x <= count - 4; x += 4) {
+          uint32x4_t vi = vld1q_u32(irow + x);
+          uint32x4_t vf = vld1q_u32(frow + x);
+          uint32x4_t vsum = vaddq_u32(vi, vf);
+          vst1q_u32(irow + x, vsum);
+        }
+      #endif
+      for (; x < count; ++x) {
+        irow[x] += frow[x];
       }
     }
     ++rescaler->src_y;
