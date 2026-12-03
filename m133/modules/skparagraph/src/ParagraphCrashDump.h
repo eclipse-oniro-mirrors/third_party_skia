@@ -23,17 +23,27 @@
 // the process on an out-of-bounds index with no diagnostics at all in release
 // builds. ParagraphImpl::run(RunIndex) is the typical entry into that path.
 //
-// This header declares the skparagraph side of the OHOS fatal-dump hook that
-// core skia calls (SkInstallFatalCollectionDump) right before the trap:
-// while a paragraph is being processed (tracked by ParagraphScope, installed
-// at every ParagraphImpl public entry point), its state is dumped to hilog
-// and stderr, so the fault log around the crash carries the data needed to
-// reproduce the failure: text digest, run/cluster/block tables (runs carry
-// the font matching result: family name + glyph IDs), counts and the
-// internal state-machine phase.
+// This header declares the dump called by the accessor prechecks in
+// ParagraphImpl (run(), cluster(), block(); runByCluster() funnels through
+// the first two). When one of these funnel points is about to index out of
+// bounds, the paragraph's state is dumped to hilog and stderr right before
+// the trapping access, so the fault log around the crash carries the data
+// needed to reproduce the failure: text digest, run/cluster/block tables
+// (runs carry the font matching result: family name + glyph IDs), counts and
+// the internal state-machine phase.
+//
+// The whole mechanism lives inside the skparagraph module; core skia is not
+// involved and stays untouched. Crash semantics are unchanged: the offending
+// fRuns[i]/fClusters[i]/fTextStyles[i] access still happens right after the
+// dump returns, with the same index at the same place, so the faultlog stack
+// signature is exactly what it would be without this feature. The prechecks
+// cover the funnel points where stale cross-table indexes (cluster->runIndex,
+// textIndex->clusterIndex, blockIndex) surface; other direct indexing sites
+// in skparagraph are not covered and can be given the same precheck pattern
+// one by one as field data demands.
 //
 // Cost on the happy path: one predictable compare+branch in the hot
-// accessors plus a pointer store per public entry point.
+// accessors.
 
 #ifdef ENABLE_TEXT_ENHANCE
 
@@ -46,33 +56,13 @@ class ParagraphImpl;
 
 namespace crashdump {
 
-// Dumps the state of 'paragraph' (or, when null, the paragraph tracked by
-// the current thread's ParagraphScope / the last paragraph that entered a
-// scope on any thread) for a fatal out-of-bounds collection access, then
-// returns. The caller is expected to trap immediately afterwards; the crash
-// itself is not prevented by design. Re-entrant calls are suppressed, so a
-// second bounds failure raised by the dump does not recurse.
+// Dumps 'paragraph' for a fatal out-of-bounds collection access, then
+// returns. The caller is expected to trap immediately afterwards in the
+// crashing access itself; the crash is not prevented by design. Re-entrant
+// calls are suppressed, so a precheck hit while a dump is already in flight
+// does not produce a second dump.
 void ReportFatalBounds(const char* where, size_t index, size_t size,
-                       ParagraphImpl* paragraph);
-
-// Callback installed into core skia (SkAssert.h) at library load time.
-void OnFatalCollectionBounds(size_t index, size_t size);
-
-// Tracks the paragraph currently being processed by a ParagraphImpl public
-// entry point so that fatal container traps deep inside can be attributed to
-// it. Nested scopes are supported (the previous state is restored on exit).
-// 'phase' must be a string literal ("layout", "paint", "query", ...).
-class ParagraphScope {
-public:
-    ParagraphScope(ParagraphImpl* paragraph, const char* phase);
-    ~ParagraphScope();
-    ParagraphScope(const ParagraphScope&) = delete;
-    ParagraphScope& operator=(const ParagraphScope&) = delete;
-
-private:
-    ParagraphImpl* fPrev;
-    const char* fPrevPhase;
-};
+                       ParagraphImpl& paragraph);
 
 }  // namespace crashdump
 }  // namespace textlayout

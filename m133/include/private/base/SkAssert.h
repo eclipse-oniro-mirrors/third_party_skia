@@ -50,26 +50,6 @@
 */
 [[noreturn]] SK_API extern void sk_abort_no_print(void);
 
-#ifdef ENABLE_TEXT_ENHANCE
-/** OHOS extension (compiled only when ENABLE_TEXT_ENHANCE is defined):
-    fatal collection-bounds dump hook.
-    sk_on_collection_bounds_failure() runs on the fatal path of
-    sk_collection_check_bounds() (i.e. every SkTArray/SkSpan/SkTDArray
-    operator[] index failure), right before the process traps. It executes
-    in normal (non-signal) code context, but the process is about to die:
-    a handler must be cheap, must not throw, and must tolerate re-entrancy.
-    Install a handler with SkInstallFatalCollectionDump(); the storage is
-    zero-initialized, so installing during static initialization is safe.
-    Builds without ENABLE_TEXT_ENHANCE see no hook at all (no declarations,
-    no call site, no symbols), exactly like upstream. Note: the storage
-    lives in SkMemory_malloc.cpp inside the skia core target, which must
-    see the same define as the call sites (on OHOS both do: core gets it
-    from the skia_public config, skparagraph from its own defines). */
-using SkFatalCollectionDump = void (*)(size_t index, size_t size);
-SK_API void SkInstallFatalCollectionDump(SkFatalCollectionDump handler);
-SK_API void sk_on_collection_bounds_failure(size_t index, size_t size);
-#endif  // ENABLE_TEXT_ENHANCE
-
 #if defined(SK_BUILD_FOR_GOOGLE3)
     void SkDebugfForDumpStackTrace(const char* data, void* unused);
     namespace base {
@@ -166,13 +146,6 @@ template <typename T> SK_API inline T sk_collection_check_bounds(T i, T size) {
     }
 
     SK_UNLIKELY {
-#ifdef ENABLE_TEXT_ENHANCE
-        // OHOS: give the crashing module (e.g. skparagraph) one chance to dump
-        // its state before the trap. No-op unless a handler was installed;
-        // crash semantics (trap/abort below) are unchanged. Compiled out
-        // entirely (together with the hook symbols) without the define.
-        sk_on_collection_bounds_failure(static_cast<size_t>(i), static_cast<size_t>(size));
-#endif
         #if defined(SK_DEBUG)
             sk_print_index_out_of_bounds(static_cast<size_t>(i), static_cast<size_t>(size));
         #else

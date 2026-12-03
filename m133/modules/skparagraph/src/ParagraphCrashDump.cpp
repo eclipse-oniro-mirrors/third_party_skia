@@ -14,10 +14,12 @@
  */
 
 // Implementation of the crash-time paragraph state dump declared in
-// ParagraphCrashDump.h (see that header for the rationale). Split out of
-// ParagraphImpl.cpp: that file keeps only the one-line ParagraphScope
-// markers at the public entry points and the run()/cluster()/block()
-// prechecks; everything on the fatal path lives here.
+// ParagraphCrashDump.h (see that header for the rationale). ParagraphImpl
+// keeps only the accessor prechecks (run()/cluster()/block()) that call
+// ReportFatalBounds() right before the trapping access; everything on the
+// fatal path lives here. Core skia is not involved: the trap still comes
+// from the original fRuns[i]/fClusters[i]/fTextStyles[i] access after the
+// dump returns.
 
 #ifdef ENABLE_TEXT_ENHANCE
 
@@ -29,7 +31,6 @@
 #include <cstdio>
 #include <cstring>
 
-#include "include/private/base/SkAssert.h"   // SkInstallFatalCollectionDump
 #include "log.h"                             // LOGE
 #include "modules/skparagraph/src/ParagraphImpl.h"
 
@@ -41,14 +42,15 @@ namespace textlayout {
 //
 // sk_collection_check_bounds (SkAssert.h) traps the process on any
 // SkTArray/SkSpan index OOB without printing anything in release builds.
-// The hook installed below (SkInstallFatalCollectionDump) lets skparagraph
-// dump the state of the paragraph being processed right before the trap, so
-// hilog around the crash carries enough data to reproduce the failure:
-// text digest, run/cluster/block tables (runs carry the font matching
-// result: family name + glyph IDs), counts and state-machine phase.
+// The accessor prechecks in ParagraphImpl (run()/cluster()/block()) call
+// ReportFatalBounds() right before the trapping access, so hilog around the
+// crash carries enough data to reproduce the failure: text digest,
+// run/cluster/block tables (runs carry the font matching result: family
+// name + glyph IDs), counts and state-machine phase.
 //
 // Constraints for this code (fatal path, process about to die):
-//  - re-entrancy suppressed (a second trap while dumping must not recurse);
+//  - re-entrancy suppressed (a precheck hit while a dump is in flight must
+//    not start a second dump);
 //  - only fixed stack buffers + snprintf are used (no ostringstream /
 //    std::string of our own, nothing that depends on further allocation;
 //    the per-run family name lookup is the one deliberate exception —
@@ -61,30 +63,10 @@ namespace crashdump {
 
 namespace {
 
-// Paragraph currently being processed on this thread. Written by
-// ParagraphScope on every public entry point; read only on the fatal path.
-ParagraphImpl*& CurrentParagraph() {
-    thread_local ParagraphImpl* current = nullptr;
-    return current;
-}
-
-const char*& CurrentPhase() {
-    thread_local const char* phase = nullptr;
-    return phase;
-}
-
-// Last paragraph that entered a scope on any thread. Best-effort fallback
-// when the trapping thread has no active scope (e.g. a TextLine handed out
-// by GetTextLines() and used directly by the caller).
-std::atomic<ParagraphImpl*>& LastActiveParagraph() {
-    static std::atomic<ParagraphImpl*> last{nullptr};
-    return last;
-}
-
-// Re-entrancy guard: the dump itself walks collections, so a second fatal
-// error during the dump must not recurse. Intentionally never reset: the
-// caller traps right after the dump, and any bounds failure raised by the
-// dump itself must not produce a second dump.
+// Re-entrancy guard: the dump itself walks the paragraph's collections, so a
+// precheck hit while a dump is already in flight must not produce a second
+// dump. Intentionally never reset: the caller traps right after the dump, and
+// any bounds failure raised by the dump itself must not report again.
 std::atomic<bool>& Dumping() {
     static std::atomic<bool> dumping{false};
     return dumping;
@@ -275,7 +257,7 @@ void DumpParagraph(ParagraphImpl& paragraph) {
 }  // namespace
 
 void ReportFatalBounds(const char* where, size_t index, size_t size,
-                       ParagraphImpl* paragraph) {
+                       ParagraphImpl& paragraph) {
     if (Dumping().exchange(true)) {
         // A dump is already in flight: the original report wins, and the
         // trap that follows ends the process anyway.
@@ -288,61 +270,10 @@ void ReportFatalBounds(const char* where, size_t index, size_t size,
                    where != nullptr ? where : "?", index, size);
     Emit(line);
 
-    ParagraphImpl* paragraphToDump = paragraph;
-    if (paragraphToDump == nullptr) {
-        paragraphToDump = CurrentParagraph();
-        if (paragraphToDump != nullptr) {
-            const char* phase = CurrentPhase();
-            (void)snprintf(line, sizeof(line),
-                           "[TextCrash] active scope: phase=%s paragraph=%p",
-                           phase != nullptr ? phase : "?",
-                           static_cast<const void*>(paragraphToDump));
-            Emit(line);
-        }
-    }
-    if (paragraphToDump == nullptr) {
-        paragraphToDump = LastActiveParagraph().load(std::memory_order_relaxed);
-        if (paragraphToDump != nullptr) {
-            Emit("[TextCrash] no scope on this thread, dumping last active paragraph (best effort)");
-        }
-    }
-    if (paragraphToDump == nullptr) {
-        Emit("[TextCrash] no paragraph context available for this crash");
-        return;
-    }
-
-    DumpParagraph(*paragraphToDump);
-}
-
-void OnFatalCollectionBounds(size_t index, size_t size) {
-    ReportFatalBounds("sk_collection_check_bounds", index, size, nullptr);
-}
-
-ParagraphScope::ParagraphScope(ParagraphImpl* paragraph, const char* phase)
-    : fPrev(CurrentParagraph()), fPrevPhase(CurrentPhase()) {
-    CurrentParagraph() = paragraph;
-    CurrentPhase() = phase;
-    if (paragraph != nullptr) {
-        LastActiveParagraph().store(paragraph, std::memory_order_relaxed);
-    }
-}
-
-ParagraphScope::~ParagraphScope() {
-    CurrentParagraph() = fPrev;
-    CurrentPhase() = fPrevPhase;
+    DumpParagraph(paragraph);
 }
 
 }  // namespace crashdump
-
-namespace {
-// Installs the skparagraph fatal dump into core skia at library load time.
-// The hook storage (SkMemory_malloc.cpp) is zero-initialized before any
-// dynamic initializer runs, so this write is safe in any static-init order.
-[[maybe_unused]] const bool gParagraphCrashDumpHookInstalled = [] {
-    SkInstallFatalCollectionDump(&crashdump::OnFatalCollectionBounds);
-    return true;
-}();
-}  // namespace
 
 }  // namespace textlayout
 }  // namespace skia

@@ -205,9 +205,6 @@ ParagraphImpl::ParagraphImpl(const SkString& text,
         , fHasWhitespacesInside(false)
         , fTrailingSpaces(0)
 {
-#ifdef ENABLE_TEXT_ENHANCE
-    crashdump::ParagraphScope crashScope(this, "build");
-#endif
     SkASSERT(fUnicode);
 #ifdef ENABLE_TEXT_ENHANCE
     this->detectTabCharacter();
@@ -247,7 +244,6 @@ int32_t ParagraphImpl::unresolvedGlyphs() {
 #ifdef ENABLE_TEXT_ENHANCE
 bool ParagraphImpl::GetLineFontMetrics(const size_t lineNumber, size_t& charNumber,
     std::vector<RSFontMetrics>& fontMetrics) {
-    crashdump::ParagraphScope crashScope(this, "GetLineFontMetrics");
     if (lineNumber > fLines.size() || !lineNumber ||
         !fLines[lineNumber - 1].getLineAllRuns().size()) {
         return false;
@@ -385,7 +381,6 @@ void ParagraphImpl::getIntrinsicSize(SkScalar& maxIntrinsicWidth, SkScalar& minI
 void ParagraphImpl::layout(SkScalar rawWidth) {
 #ifdef ENABLE_TEXT_ENHANCE
     TEXT_TRACE_FUNC();
-    crashdump::ParagraphScope crashScope(this, "layout");
     if (fUseLayoutConstraints) {
         rawWidth = fConstraintsWidth;
     }
@@ -1034,7 +1029,6 @@ bool ParagraphImpl::needBreakShapedTextIntoLines()
 void ParagraphImpl::paint(SkCanvas* canvas, SkScalar x, SkScalar y) {
 #ifdef ENABLE_TEXT_ENHANCE
     TEXT_TRACE_FUNC();
-    crashdump::ParagraphScope crashScope(this, "paint");
     if (fState >= kFormatted) {
         fState = kDrawn;
     }
@@ -1046,7 +1040,6 @@ void ParagraphImpl::paint(SkCanvas* canvas, SkScalar x, SkScalar y) {
 void ParagraphImpl::paint(ParagraphPainter* painter, SkScalar x, SkScalar y) {
 #ifdef ENABLE_TEXT_ENHANCE
     TEXT_TRACE_FUNC();
-    crashdump::ParagraphScope crashScope(this, "paint");
     if (fState >= kFormatted) {
         fState = kDrawn;
     }
@@ -1066,7 +1059,6 @@ void ParagraphImpl::paint(ParagraphPainter* painter, SkScalar x, SkScalar y) {
 #ifdef ENABLE_TEXT_ENHANCE
 void ParagraphImpl::paint(ParagraphPainter* painter, RSPath* path, SkScalar hOffset, SkScalar vOffset) {
     TEXT_TRACE_FUNC();
-    crashdump::ParagraphScope crashScope(this, "paintOnPath");
     if (fState >= kFormatted) {
         fState = kDrawn;
     }
@@ -2411,7 +2403,6 @@ std::vector<TextBox> ParagraphImpl::getRectsForRange(unsigned start,
                                                      RectWidthStyle rectWidthStyle) {
     std::vector<TextBox> results;
 #ifdef ENABLE_TEXT_ENHANCE
-    crashdump::ParagraphScope crashScope(this, "getRectsForRange");
     if (fText.isEmpty() || fState < kShaped) {
 #else
     if (fText.isEmpty()) {
@@ -2487,7 +2478,6 @@ std::vector<TextBox> ParagraphImpl::getRectsForRange(unsigned start,
 std::vector<TextBox> ParagraphImpl::getRectsForPlaceholders() {
   std::vector<TextBox> boxes;
 #ifdef ENABLE_TEXT_ENHANCE
-  crashdump::ParagraphScope crashScope(this, "getRectsForPlaceholders");
   // this method should not be called before kshaped
     if (fText.isEmpty() || fState < kShaped) {
 #else
@@ -2518,9 +2508,6 @@ std::vector<TextBox> ParagraphImpl::getRectsForPlaceholders() {
 
 // TODO: Optimize (save cluster <-> codepoint connection)
 PositionWithAffinity ParagraphImpl::getGlyphPositionAtCoordinate(SkScalar dx, SkScalar dy) {
-#ifdef ENABLE_TEXT_ENHANCE
-    crashdump::ParagraphScope crashScope(this, "getGlyphPositionAtCoordinate");
-#endif
     if (fText.isEmpty()) {
         return {0, Affinity::kDownstream};
     }
@@ -2551,9 +2538,6 @@ PositionWithAffinity ParagraphImpl::getGlyphPositionAtCoordinate(SkScalar dx, Sk
 // the glyph at index offset.
 // By "glyph" they mean a character index - indicated by Minikin's code
 SkRange<size_t> ParagraphImpl::getWordBoundary(unsigned offset) {
-#ifdef ENABLE_TEXT_ENHANCE
-    crashdump::ParagraphScope crashScope(this, "getWordBoundary");
-#endif
     if (fWords.empty()) {
         if (!fUnicode->getWords(fText.c_str(), fText.size(), nullptr, &fWords)) {
             return {0, 0 };
@@ -2578,9 +2562,6 @@ SkRange<size_t> ParagraphImpl::getWordBoundary(unsigned offset) {
 }
 
 void ParagraphImpl::getLineMetrics(std::vector<LineMetrics>& metrics) {
-#ifdef ENABLE_TEXT_ENHANCE
-    crashdump::ParagraphScope crashScope(this, "getLineMetrics");
-#endif
     metrics.clear();
     for (auto& line : fLines) {
         metrics.emplace_back(line.getMetrics());
@@ -2606,7 +2587,7 @@ Cluster& ParagraphImpl::cluster(ClusterIndex clusterIndex) {
         // OHOS: dump paragraph state before the SkTArray bounds trap below
         // (crash semantics unchanged). See ParagraphCrashDump.h.
         crashdump::ReportFatalBounds("ParagraphImpl::cluster", clusterIndex,
-                                     static_cast<size_t>(fClusters.size()), this);
+                                     static_cast<size_t>(fClusters.size()), *this);
     }
 #endif
     return fClusters[clusterIndex];
@@ -2630,7 +2611,7 @@ Block& ParagraphImpl::block(BlockIndex blockIndex) {
         // OHOS: dump paragraph state before the SkTArray bounds trap below
         // (crash semantics unchanged). See ParagraphCrashDump.h.
         crashdump::ReportFatalBounds("ParagraphImpl::block", blockIndex,
-                                     static_cast<size_t>(fTextStyles.size()), this);
+                                     static_cast<size_t>(fTextStyles.size()), *this);
     }
 #endif
     return fTextStyles[blockIndex];
@@ -2828,9 +2809,6 @@ LineBreakStrategy ParagraphImpl::getLineBreakStrategy() const {
 #endif
 
 void ParagraphImpl::updateFontSize(size_t from, size_t to, SkScalar fontSize) {
-#ifdef ENABLE_TEXT_ENHANCE
-  crashdump::ParagraphScope crashScope(this, "updateFontSize");
-#endif
   SkASSERT(from == 0 && to == fText.size());
   auto defaultStyle = fParagraphStyle.getTextStyle();
   defaultStyle.setFontSize(fontSize);
@@ -2854,9 +2832,6 @@ void ParagraphImpl::updateTextAlign(TextAlign textAlign) {
 }
 
 void ParagraphImpl::updateForegroundPaint(size_t from, size_t to, SkPaint paint) {
-#ifdef ENABLE_TEXT_ENHANCE
-    crashdump::ParagraphScope crashScope(this, "updateForegroundPaint");
-#endif
     SkASSERT(from == 0 && to == fText.size());
     auto defaultStyle = fParagraphStyle.getTextStyle();
     defaultStyle.setForegroundColor(paint);
@@ -2868,9 +2843,6 @@ void ParagraphImpl::updateForegroundPaint(size_t from, size_t to, SkPaint paint)
 }
 
 void ParagraphImpl::updateBackgroundPaint(size_t from, size_t to, SkPaint paint) {
-#ifdef ENABLE_TEXT_ENHANCE
-    crashdump::ParagraphScope crashScope(this, "updateBackgroundPaint");
-#endif
     SkASSERT(from == 0 && to == fText.size());
     auto defaultStyle = fParagraphStyle.getTextStyle();
     defaultStyle.setBackgroundColor(paint);
@@ -2904,7 +2876,6 @@ ParagraphPainter::PaintID ParagraphImpl::updateTextStyleColorAndForeground(TextS
 std::vector<ParagraphPainter::PaintID> ParagraphImpl::updateColor(size_t from, size_t to, SkColor color,
     UtfEncodeType encodeType) {
     std::vector<ParagraphPainter::PaintID> unresolvedPaintID;
-    crashdump::ParagraphScope crashScope(this, "updateColor");
     if (from >= to) {
         return unresolvedPaintID;
     }
@@ -3065,9 +3036,6 @@ void ParagraphImpl::ensureUTF16Mapping() {
 }
 
 void ParagraphImpl::visit(const Visitor& visitor) {
-#ifdef ENABLE_TEXT_ENHANCE
-    crashdump::ParagraphScope crashScope(this, "visit");
-#endif
 #ifndef ENABLE_TEXT_ENHANCE
     int lineNumber = 0;
     for (auto& line : fLines) {
@@ -3366,7 +3334,6 @@ std::vector<Paragraph::FontInfo> ParagraphImpl::getFonts() const {
 #ifdef ENABLE_TEXT_ENHANCE
 RSFontMetrics ParagraphImpl::measureText()
 {
-    crashdump::ParagraphScope crashScope(this, "measureText");
     RSFontMetrics metrics;
     if (fRuns.empty()) {
         return metrics;
@@ -3405,7 +3372,6 @@ RSFontMetrics ParagraphImpl::measureText()
 }
 
 std::vector<std::shared_ptr<TextLineBase>> ParagraphImpl::GetTextLines() {
-    crashdump::ParagraphScope crashScope(this, "GetTextLines");
     std::vector<std::shared_ptr<TextLineBase>> textLineBases;
     textLineBases.reserve(fLines.size());
     for (int i = 0; i < fLines.size(); ++i) {
@@ -3453,7 +3419,6 @@ void ParagraphImpl::copyProperties(const ParagraphImpl& source) {
 }
 
 std::unique_ptr<Paragraph> ParagraphImpl::createCroppedCopy(size_t startIndex, size_t count) {
-    crashdump::ParagraphScope crashScope(this, "createCroppedCopy");
     std::unique_ptr<ParagraphImpl> paragraph = std::make_unique<ParagraphImpl>();
     paragraph->copyProperties(*this);
 
@@ -3521,7 +3486,6 @@ SkIRect ParagraphImpl::generatePaintRegion(SkScalar x, SkScalar y) {
 
 std::unique_ptr<Paragraph> ParagraphImpl::CloneSelf()
 {
-    crashdump::ParagraphScope crashScope(this, "CloneSelf");
     std::unique_ptr<ParagraphImpl> paragraph = std::make_unique<ParagraphImpl>();
 
     paragraph->fFontCollection = this->fFontCollection;
@@ -3793,7 +3757,6 @@ size_t ParagraphImpl::findNextUTF8Position(size_t utf8Pos) const
 
 PositionWithAffinity ParagraphImpl::getCharacterPositionAtCoordinate(SkScalar dx, SkScalar dy,
     RSDrawing::TextEncoding encoding) {
-    crashdump::ParagraphScope crashScope(this, "getCharacterPositionAtCoordinate");
     if (fText.isEmpty()) {
         return {0, Affinity::kDownstream};
     }
@@ -3927,7 +3890,6 @@ void ParagraphImpl::processCharToGlyphRange(const Run& run, size_t overlapStart,
 
 TextRange ParagraphImpl::getCharacterRangeForGlyphRange(size_t glyphStart, size_t glyphEnd,
     GlyphRange* actualGlyphRange, RSDrawing::TextEncoding encoding) {
-    crashdump::ParagraphScope crashScope(this, "getCharacterRangeForGlyphRange");
     if (fText.isEmpty() || fRuns.empty()) {
         if (actualGlyphRange != nullptr) {
             *actualGlyphRange = EMPTY_RANGE;
@@ -3976,7 +3938,6 @@ TextRange ParagraphImpl::getCharacterRangeForGlyphRange(size_t glyphStart, size_
 
 GlyphRange ParagraphImpl::getGlyphRangeForCharacterRange(size_t charStart, size_t charEnd,
     TextRange* actualCharRange, RSDrawing::TextEncoding encoding) {
-    crashdump::ParagraphScope crashScope(this, "getGlyphRangeForCharacterRange");
     if (fText.isEmpty() || fRuns.empty()) {
         if (actualCharRange != nullptr) {
             *actualCharRange = EMPTY_RANGE;

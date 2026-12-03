@@ -63,27 +63,6 @@ void sk_abort_no_print() {
 #endif
 }
 
-#ifdef ENABLE_TEXT_ENHANCE
-// OHOS extension (compiled only when ENABLE_TEXT_ENHANCE is defined):
-// storage for the fatal collection-bounds dump hook (see SkAssert.h).
-// The hook is installed once, during static initialization (before any
-// worker thread exists), so a plain pointer read on the fatal path is
-// safe. Guarded with the same define as the SkAssert.h call sites; the
-// skia core target gets it from the skia_public config, so the symbols
-// exist exactly for the builds whose call sites reference them.
-static SkFatalCollectionDump gSkFatalCollectionDump = nullptr;
-
-void SkInstallFatalCollectionDump(SkFatalCollectionDump handler) {
-    gSkFatalCollectionDump = handler;
-}
-
-void sk_on_collection_bounds_failure(size_t index, size_t size) {
-    if (gSkFatalCollectionDump != nullptr) {
-        gSkFatalCollectionDump(index, size);
-    }
-}
-#endif  // ENABLE_TEXT_ENHANCE
-
 void sk_out_of_memory(void) {
     SkDEBUGFAIL("sk_out_of_memory");
 #if defined(SK_BUILD_FOR_AFL_FUZZ)

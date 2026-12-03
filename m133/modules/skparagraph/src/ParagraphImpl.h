@@ -468,11 +468,10 @@ public:
             // OHOS: dump the paragraph state before the bounds trap. The dump
             // returns normally; the trap itself still happens right below in
             // fRuns[runIndex] (sk_collection_check_bounds), so the crash
-            // semantics are unchanged. Covers callers that reach run()
-            // outside any ParagraphScope (e.g. TextLine handed out by
-            // GetTextLines and used directly).
+            // semantics and the faultlog stack signature are unchanged. The
+            // paragraph is passed directly, so no scope tracking is needed.
             crashdump::ReportFatalBounds("ParagraphImpl::run", runIndex,
-                                         static_cast<size_t>(fRuns.size()), this);
+                                         static_cast<size_t>(fRuns.size()), *this);
         }
 #endif
         return fRuns[runIndex];
