@@ -45,9 +45,11 @@ namespace textlayout {
 // SkTArray/SkSpan index OOB without printing anything in release builds.
 // The accessor prechecks in ParagraphImpl (run()/cluster()/block()) call
 // ReportFatalBounds() right before the trapping access, so hilog around the
-// crash carries enough data to reproduce the failure: text digest,
-// run/cluster/block tables (runs carry the font matching result: family
-// name + glyph IDs), counts and state-machine phase.
+// crash carries enough data to reproduce the failure: text digest, every
+// layout-affecting property of the paragraph style (incl. strut and default
+// text style) and of each block's text style, run/cluster/block/line tables
+// (runs carry the font matching result: family name + glyph IDs), counts
+// and the state-machine phase.
 //
 // Constraints for this code (fatal path, process about to die):
 //  - re-entrancy suppressed (a precheck hit while a dump is in flight must
@@ -80,6 +82,7 @@ constexpr int kMaxDumpedBlocks = 16;        // block table cap
 constexpr int kMaxDumpedLines = 8;          // line table cap
 constexpr int kMaxDumpedTailClusters = 4;   // last clusters (runIndex source)
 constexpr size_t kLineSize = 512;           // one dump line, hilog-safe
+constexpr size_t kFamiliesBytes = 168;       // family list buffer (%.164s + "..." + NUL)
 
 const char* StateName(InternalState state) {
     switch (state) {
@@ -165,13 +168,155 @@ void FormatGlyphIds(const Run& run, char* out, size_t outSize) {
     }
 }
 
+// Renders a font family request list as '|' separated names (with "..."
+// when not all names fit) into out (NUL terminated). The families are the
+// font matching priority input; the run table shows the resolved family.
+// A name is only written when it fits in full, so snprintf_s never
+// truncates and a negative return (unreachable failure) keeps the prefix.
+void FormatFontFamilies(const std::vector<SkString>& families, char* out, size_t outSize) {
+    size_t written = 0;
+    size_t dumped = 0;
+    out[0] = '\0';
+    for (const auto& family : families) {
+        if (outSize - written < 2 || family.size() > outSize - written - 2) {
+            break;
+        }
+        const int n = snprintf_s(out + written, outSize - written, outSize - written - 1,
+                                 "%s|", family.c_str());
+        if (n < 0) {
+            break;
+        }
+        written += static_cast<size_t>(n);
+        ++dumped;
+    }
+    if (written > 0 && out[written - 1] == '|') {
+        out[--written] = '\0';
+    }
+    if (dumped < families.size() && outSize - written > sizeof("...")) {
+        (void)snprintf_s(out + written, outSize - written, outSize - written - 1, "...");
+    }
+}
+
+// --- style dump ------------------------------------------------------------
+// 'tag' identifies the style owner in the output ("style.default",
+// "blk[3]"). Only properties that influence the shaping/layout result are
+// printed; paint-only inputs (color, decoration, shadows, backgrounds) are
+// deliberately left out.
+
+// Font matching inputs of a text style: the requested family priority list,
+// explicitly registered typefaces (OHOS: they take precedence over the
+// families), size/weight/width/slant, shaping features, font variation
+// coordinates and the locale.
+void DumpTextStyleFont(const char* tag, const TextStyle& style) {
+    char families[kFamiliesBytes];
+    FormatFontFamilies(style.getFontFamilies(), families, sizeof(families));
+    const auto& fontArgs = style.getFontArguments();
+    EmitLine("[TextCrash] %s font: families=[%.164s] typefaces=%zu size=%.1f "
+             "weight=%d width=%d slant=%d features=%zu fontArgs=%d coords=%zu locale=%.32s",
+             tag, families, style.getFontTypefaces().size(), style.getFontSize(),
+             style.getFontStyle().GetWeight(), style.getFontStyle().GetWidth(),
+             static_cast<int>(style.getFontStyle().GetSlant()),
+             style.getFontFeatureNumber(), fontArgs.has_value() ? 1 : 0,
+             fontArgs.has_value() ? fontArgs->getCoordinates().size() : 0,
+             style.getLocale().c_str());
+}
+
+// Line metrics inputs of a text style: letter/word spacing (advance
+// modification), the height multiplier and its inputs/clamps, vertical
+// shifts, baseline choice, fake bold (OneLineShaper maps it to
+// Font::SetEmbolden, which changes advances), custom symbol handling and
+// the placeholder marker.
+void DumpTextStyleMetrics(const char* tag, const TextStyle& style) {
+    EmitLine("[TextCrash] %s metrics: letterSpacing=%.2f wordSpacing=%.2f height=%.2f "
+             "heightOverride=%d halfLeading=%d minLH=%g maxLH=%g lhStyle=%d badge=%d "
+             "baseShift=%.2f vAlignShift=%.2f baseline=%d fakeBold=%d customSymbol=%d "
+             "placeholder=%d",
+             tag, style.getLetterSpacing(), style.getWordSpacing(), style.getHeight(),
+             static_cast<int>(style.getHeightOverride()),
+             static_cast<int>(style.getHalfLeading()), style.getMinLineHeight(),
+             style.getMaxLineHeight(), static_cast<int>(style.getLineHeightStyle()),
+             static_cast<int>(style.getTextBadgeType()), style.getBaselineShift(),
+             style.getVerticalAlignShift(), static_cast<int>(style.getTextBaseline()),
+             static_cast<int>(style.isFakeBoldEnabled()),
+             static_cast<int>(style.isCustomSymbol()),
+             static_cast<int>(style.isPlaceholder()));
+}
+
+// Both style lines, for callers that want the full text style.
+void DumpTextStyle(const char* tag, const TextStyle& style) {
+    DumpTextStyleFont(tag, style);
+    DumpTextStyleMetrics(tag, style);
+}
+
+// Layout-affecting paragraph style properties: line limits and ellipsis
+// (incl. OHOS ellipsis modality), alignment and direction, height
+// multiplier, text height behavior and the OHOS layout behavior switches.
+// Indent vectors print their size and first element.
+void DumpParagraphStyle(const ParagraphStyle& style) {
+    const auto& headIndents = style.getHeadIndents();
+    const auto& tailIndents = style.getTailIndents();
+    EmitLine("[TextCrash] style: maxLines=%zu ellipsisLen=%zu/%zu ellipsisMod=%d align=%d "
+             "dir=%d height=%.2f",
+             style.getMaxLines(), style.getEllipsis().size(),
+             style.getEllipsisUtf16().size(), static_cast<int>(style.getEllipsisMod()),
+             static_cast<int>(style.getTextAlign()),
+             static_cast<int>(style.getTextDirection()), style.getHeight());
+    EmitLine("[TextCrash] style: hBehavior=%d roundingHack=%d replaceTab=%d hinting=%d "
+             "splitRatio=%.2f overflower=%d valign=%d",
+             static_cast<int>(style.getTextHeightBehavior()),
+             static_cast<int>(style.getApplyRoundingHack()),
+             static_cast<int>(style.getReplaceTabCharacters()),
+             static_cast<int>(style.hintingIsOn()), style.getTextSplitRatio(),
+             static_cast<int>(style.getTextOverflower()),
+             static_cast<int>(style.getVerticalAlignment()));
+    EmitLine("[TextCrash] style: lineSpacing=%.2f paraSpacing=%.2f endParaSpacing=%d "
+             "includeFontPad=%d fallbackLineSpacing=%d firstIndent=%.1f headIndents=%zu/%.1f "
+             "tailIndents=%zu/%.1f",
+             style.getLineSpacing(), style.getParagraphSpacing(),
+             static_cast<int>(style.getIsEndAddParagraphSpacing()),
+             static_cast<int>(style.getIncludeFontPadding()),
+             static_cast<int>(style.getFallbackLineSpacing()), style.getFirstLineIndent(),
+             headIndents.size(), headIndents.empty() ? 0.0 : headIndents[0],
+             tailIndents.size(), tailIndents.empty() ? 0.0 : tailIndents[0]);
+    EmitLine("[TextCrash] style: autoSpace=%d compressHeadPunc=%d puncOverflow=%d "
+             "trailingSpace=%d orphanOpt=%d localeBreak=%d ctrlCharSpacing=%d tab=%d/%.1f",
+             static_cast<int>(style.getEnableAutoSpace()),
+             static_cast<int>(style.getCompressHeadPunctuation()),
+             static_cast<int>(style.getPunctuationOverflow()),
+             static_cast<int>(style.getTrailingSpaceOptimized()),
+             static_cast<int>(style.getOrphanCharOptimization()),
+             static_cast<int>(style.getUseLocaleForTextBreak()),
+             static_cast<int>(style.getDisableSpacingForControlChar()),
+             static_cast<int>(style.getTextTab().alignment), style.getTextTab().location);
+}
+
+// Strut: when enabled it forces the metrics of every line; the strut font
+// request (families + weight/width/slant) drives the strut font matching
+// and the word break / line break strategy choices shape line breaking.
+void DumpStrutStyle(const StrutStyle& strut) {
+    char families[kFamiliesBytes];
+    FormatFontFamilies(strut.getFontFamilies(), families, sizeof(families));
+    EmitLine("[TextCrash] strut: enabled=%d forceHeight=%d heightOverride=%d halfLeading=%d "
+             "size=%.1f height=%.2f leading=%.2f weight=%d width=%d slant=%d wordBreak=%d "
+             "lineBreak=%d families=[%.164s]",
+             static_cast<int>(strut.getStrutEnabled()),
+             static_cast<int>(strut.getForceStrutHeight()),
+             static_cast<int>(strut.getHeightOverride()),
+             static_cast<int>(strut.getHalfLeading()), strut.getFontSize(),
+             strut.getHeight(), strut.getLeading(), strut.getFontStyle().GetWeight(),
+             strut.getFontStyle().GetWidth(),
+             static_cast<int>(strut.getFontStyle().GetSlant()),
+             static_cast<int>(strut.getWordBreakType()),
+             static_cast<int>(strut.getLineBreakStrategy()), families);
+}
+
 // --- dump sections ---------------------------------------------------------
 // Each section prints only what its own lines need, and every loop is
 // bounded, so a healthy paragraph produces a bounded, deterministic report
 // (a corrupted one may crash inside; acceptable, see the block comment
 // above).
 
-// Identity, state, text digest, style knobs and the five table counts.
+// Identity, state, text digest and the five table counts.
 // The non-const internal accessors below are intentional: they are the
 // only public way to reach these tables from outside the class.
 void DumpSummary(ParagraphImpl& paragraph) {
@@ -180,15 +325,11 @@ void DumpSummary(ParagraphImpl& paragraph) {
              static_cast<const void*>(&paragraph), StateName(paragraph.state()),
              text.size(), TextDigest(text.data(), text.size()));
 
-    const auto& style = paragraph.paragraphStyle();
-    EmitLine("[TextCrash] style: maxLines=%zu ellipsisLen=%zu align=%d layoutRawWidth=%.1f",
-             style.getMaxLines(), style.getEllipsis().size(),
-             static_cast<int>(style.getTextAlign()), paragraph.getLayoutRawWidth());
-
     EmitLine("[TextCrash] counts: runs=%zu clusters=%zu blocks=%zu placeholders=%zu "
-             "lines=%d lineNumber=%zu",
+             "lines=%d lineNumber=%zu layoutRawWidth=%.1f",
              paragraph.runs().size(), paragraph.clusters().size(), paragraph.styles().size(),
-             paragraph.placeholders().size(), paragraph.lines().size(), paragraph.lineNumber());
+             paragraph.placeholders().size(), paragraph.lines().size(),
+             paragraph.lineNumber(), paragraph.getLayoutRawWidth());
 }
 
 // Run table: text/cluster ranges reveal a runIndex that fell off the end
@@ -218,14 +359,17 @@ void DumpRunTable(SkSpan<Run> runs) {
 }
 
 // Block table: block ranges beyond textLen are a classic root cause for
-// downstream index confusion.
+// downstream index confusion. Each block's full layout-affecting style is
+// dumped (font matching inputs + line metrics inputs); blocks sharing a
+// style repeat it, which is accepted for the sake of locality.
 void DumpBlockTable(SkSpan<Block> blocks) {
     for (size_t i = 0; i < blocks.size() && i < static_cast<size_t>(kMaxDumpedBlocks); ++i) {
         const Block& block = blocks[i];
-        EmitLine("[TextCrash] blk[%zu/%zu]: text[%zu-%zu) fontSize=%.1f weight=%d",
-                 i, blocks.size(), block.fRange.start, block.fRange.end,
-                 block.fStyle.getFontSize(),
-                 static_cast<int>(block.fStyle.getFontStyle().GetWeight()));
+        char tag[24];  // "blk[4294967295]" + NUL
+        (void)snprintf_s(tag, sizeof(tag), sizeof(tag) - 1, "blk[%zu]", i);
+        EmitLine("[TextCrash] %s/%zu: text[%zu-%zu)", tag, blocks.size(),
+                 block.fRange.start, block.fRange.end);
+        DumpTextStyle(tag, block.fStyle);
     }
     if (blocks.size() > static_cast<size_t>(kMaxDumpedBlocks)) {
         EmitLine("[TextCrash] ... %zu more blocks truncated",
@@ -266,10 +410,14 @@ void DumpTailClusters(SkSpan<Cluster> clusters) {
     }
 }
 
-// The dump itself: the five sections in a fixed order. Only public/internal
+// The dump itself: the sections in a fixed order. Only public/internal
 // getters of ParagraphImpl are used (see each section above).
 void DumpParagraph(ParagraphImpl& paragraph) {
     DumpSummary(paragraph);
+    const auto& style = paragraph.paragraphStyle();
+    DumpParagraphStyle(style);
+    DumpStrutStyle(style.getStrutStyle());
+    DumpTextStyle("style.default", style.getTextStyle());
     DumpRunTable(paragraph.runs());
     DumpBlockTable(paragraph.styles());
     DumpLineTable(paragraph.lines());

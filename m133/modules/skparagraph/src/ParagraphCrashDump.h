@@ -28,8 +28,10 @@
 // the first two). When one of these funnel points is about to index out of
 // bounds, the paragraph's state is dumped to hilog and stderr right before
 // the trapping access, so the fault log around the crash carries the data
-// needed to reproduce the failure: text digest, run/cluster/block tables
-// (runs carry the font matching result: family name + glyph IDs), counts and
+// needed to reproduce the failure: text digest, every layout-affecting
+// property of the paragraph style (incl. strut and default text style)
+// and of each block's text style, run/cluster/block/line tables (runs
+// carry the font matching result: family name + glyph IDs), counts and
 // the internal state-machine phase.
 //
 // The whole mechanism lives inside the skparagraph module; core skia is not
