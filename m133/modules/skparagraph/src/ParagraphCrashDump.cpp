@@ -29,8 +29,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <cstring>
+#include <stdarg.h>
 
+#include <securec.h>                          // vsnprintf_s / snprintf_s
 #include "log.h"                             // LOGE
 #include "modules/skparagraph/src/ParagraphImpl.h"
 
@@ -51,10 +52,10 @@ namespace textlayout {
 // Constraints for this code (fatal path, process about to die):
 //  - re-entrancy suppressed (a precheck hit while a dump is in flight must
 //    not start a second dump);
-//  - only fixed stack buffers + snprintf are used (no ostringstream /
-//    std::string of our own, nothing that depends on further allocation;
-//    the per-run family name lookup is the one deliberate exception —
-//    best effort, the trap ends the process anyway);
+//  - only fixed stack buffers and the securec formatters are used (no
+//    ostringstream / std::string of our own, nothing that depends on
+//    further allocation; the per-run family name lookup is the one
+//    deliberate exception — best effort, the trap ends the process anyway);
 //  - reads of paragraph data are best effort: if the data itself is corrupt
 //    the dump may die too, which is acceptable (faultlogger still captures
 //    the original SIGILL stack).
@@ -104,30 +105,6 @@ uint32_t TextDigest(const char* text, size_t length) {
     return hash;
 }
 
-// Renders the first kMaxDumpedGlyphIds shaped glyph IDs of the run as a
-// space separated list (with "..." when truncated) into out (NUL
-// terminated). Together with the run's family name this is the font
-// matching result: the typeface the shaper resolved the run's text to and
-// the glyph IDs it produced for it.
-void FormatGlyphIds(const Run& run, char* out, size_t outSize) {
-    size_t written = 0;
-    out[0] = '\0';
-    const auto glyphs = run.glyphs();
-    size_t limit = glyphs.size() < kMaxDumpedGlyphIds ? glyphs.size() : kMaxDumpedGlyphIds;
-    for (size_t i = 0; i < limit; ++i) {
-        const int n = snprintf(out + written, outSize - written,
-                               i + 1 < limit ? "%u " : "%u",
-                               static_cast<unsigned>(glyphs[i]));
-        if (n <= 0 || static_cast<size_t>(n) >= outSize - written) {
-            return;  // failed or truncated: keep what already fits
-        }
-        written += static_cast<size_t>(n);
-    }
-    if (glyphs.size() > limit) {
-        (void)snprintf(out + written, outSize - written, " ...");
-    }
-}
-
 // One dump line, two channels: hilog (ERROR level, tag "Text", persisted by
 // DFX) and stderr (for local debugging).
 void Emit(const char* line) {
@@ -136,122 +113,167 @@ void Emit(const char* line) {
     (void)fflush(stderr);
 }
 
-// The dump itself. Only public/internal getters of ParagraphImpl are used,
-// and every loop is bounded, so a healthy paragraph produces a bounded,
-// deterministic report (a corrupted one may crash inside; acceptable, see
-// the block comment above).
-void DumpParagraph(ParagraphImpl& paragraph) {
-    char line[kLineSize];
+// One formatted dump line, emitted through Emit(). vsnprintf_s is the
+// securec replacement for the banned snprintf (secure-coding standard;
+// same library as the memmove_s use in Run.cpp): with count = destMax - 1
+// the buffer always ends up NUL-terminated, and should the formatted line
+// ever exceed kLineSize, vsnprintf_s keeps the fitting prefix in it.
+// Every format string below feeds clamped values (numbers are bounded by
+// their printf conversions, strings by precision or by a bounded source
+// buffer), so the output always fits; the prefix fallback is best effort,
+// like every read on this path.
+void EmitLine(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 
-    const auto text = paragraph.text();
-    (void)snprintf(line, sizeof(line),
-                   "[TextCrash] paragraph=%p state=%s textLen=%zu digest=0x%08x",
-                   static_cast<const void*>(&paragraph), StateName(paragraph.state()),
-                   text.size(), TextDigest(text.data(), text.size()));
+void EmitLine(const char* fmt, ...) {
+    char line[kLineSize];
+    va_list args;
+    va_start(args, fmt);
+    (void)vsnprintf_s(line, sizeof(line), sizeof(line) - 1, fmt, args);
+    va_end(args);
     Emit(line);
+}
+
+// Renders the first kMaxDumpedGlyphIds shaped glyph IDs of the run as a
+// space separated list (with "..." when truncated) into out (NUL
+// terminated). Together with the run's family name this is the font
+// matching result: the typeface the shaper resolved the run's text to and
+// the glyph IDs it produced for it.
+// A glyph id is a SkGlyphID (uint16_t), at most "65535 " per id, so the
+// glyphIds buffer always holds the whole capped list; the remaining-room
+// check before each snprintf_s keeps it below the bound, and a negative
+// return (unreachable failure) keeps the prefix written so far.
+void FormatGlyphIds(const Run& run, char* out, size_t outSize) {
+    constexpr size_t kGlyphIdBytes = 8;  // "65535 " + NUL, with margin
+    size_t written = 0;
+    out[0] = '\0';
+    const auto glyphs = run.glyphs();
+    size_t limit = glyphs.size() < kMaxDumpedGlyphIds ? glyphs.size() : kMaxDumpedGlyphIds;
+    for (size_t i = 0; i < limit; ++i) {
+        if (outSize - written < kGlyphIdBytes) {
+            break;
+        }
+        const int n = snprintf_s(out + written, outSize - written, outSize - written - 1,
+                                i + 1 < limit ? "%u " : "%u",
+                                static_cast<unsigned>(glyphs[i]));
+        if (n < 0) {
+            break;
+        }
+        written += static_cast<size_t>(n);
+    }
+    if (glyphs.size() > limit && outSize - written > sizeof(" ...")) {
+        (void)snprintf_s(out + written, outSize - written, outSize - written - 1, " ...");
+    }
+}
+
+// --- dump sections ---------------------------------------------------------
+// Each section prints only what its own lines need, and every loop is
+// bounded, so a healthy paragraph produces a bounded, deterministic report
+// (a corrupted one may crash inside; acceptable, see the block comment
+// above).
+
+// Identity, state, text digest, style knobs and the five table counts.
+// The non-const internal accessors below are intentional: they are the
+// only public way to reach these tables from outside the class.
+void DumpSummary(ParagraphImpl& paragraph) {
+    const auto text = paragraph.text();
+    EmitLine("[TextCrash] paragraph=%p state=%s textLen=%zu digest=0x%08x",
+             static_cast<const void*>(&paragraph), StateName(paragraph.state()),
+             text.size(), TextDigest(text.data(), text.size()));
 
     const auto& style = paragraph.paragraphStyle();
-    (void)snprintf(line, sizeof(line),
-                   "[TextCrash] style: maxLines=%zu ellipsisLen=%zu align=%d layoutRawWidth=%.1f",
-                   style.getMaxLines(), style.getEllipsis().size(),
-                   static_cast<int>(style.getTextAlign()), paragraph.getLayoutRawWidth());
-    Emit(line);
+    EmitLine("[TextCrash] style: maxLines=%zu ellipsisLen=%zu align=%d layoutRawWidth=%.1f",
+             style.getMaxLines(), style.getEllipsis().size(),
+             static_cast<int>(style.getTextAlign()), paragraph.getLayoutRawWidth());
 
-    // The non-const internal accessors below are intentional: they are the
-    // only public way to reach these tables from outside the class.
-    auto runs = paragraph.runs();
-    auto blocks = paragraph.styles();
-    auto clusters = paragraph.clusters();
-    auto placeholders = paragraph.placeholders();
-    auto& lines = paragraph.lines();
-    (void)snprintf(line, sizeof(line),
-                   "[TextCrash] counts: runs=%zu clusters=%zu blocks=%zu placeholders=%zu "
-                   "lines=%d lineNumber=%zu",
-                   runs.size(), clusters.size(), blocks.size(), placeholders.size(),
-                   lines.size(), paragraph.lineNumber());
-    Emit(line);
+    EmitLine("[TextCrash] counts: runs=%zu clusters=%zu blocks=%zu placeholders=%zu "
+             "lines=%d lineNumber=%zu",
+             paragraph.runs().size(), paragraph.clusters().size(), paragraph.styles().size(),
+             paragraph.placeholders().size(), paragraph.lines().size(), paragraph.lineNumber());
+}
 
-    // Run table: text/cluster ranges reveal a runIndex that fell off the end
-    // (e.g. a stale cluster->runIndex after fRuns was rebuilt). family and
-    // glyphIds are the font matching result for the run's text: the family
-    // the shaper resolved it to and the glyph IDs it produced. GetFamilyName
-    // allocates (std::string) — the one deliberate exception to the
-    // no-allocation constraint, best effort like every paragraph read here.
+// Run table: text/cluster ranges reveal a runIndex that fell off the end
+// (e.g. a stale cluster->runIndex after fRuns was rebuilt). family and
+// glyphIds are the font matching result for the run's text: the family
+// the shaper resolved it to and the glyph IDs it produced. GetFamilyName
+// allocates (std::string) — the one deliberate exception to the
+// no-allocation constraint, best effort like every paragraph read here.
+void DumpRunTable(SkSpan<Run> runs) {
     for (size_t i = 0; i < runs.size() && i < static_cast<size_t>(kMaxDumpedRuns); ++i) {
         const Run& run = runs[i];
         const auto typeface = run.font().GetTypeface();
         char glyphIds[kMaxDumpedGlyphIds * 6 + 8];  // "65535 " per id + "..." + NUL
         FormatGlyphIds(run, glyphIds, sizeof(glyphIds));
-        (void)snprintf(line, sizeof(line),
-                       "[TextCrash] run[%zu/%zu]: text[%zu-%zu) cluster[%zu-%zu) glyphs=%zu "
-                       "family=%.64s glyphIds=[%s] ltr=%d placeholder=%d ellipsis=%d",
-                       i, runs.size(),
-                       run.textRange().start, run.textRange().end,
-                       run.clusterRange().start, run.clusterRange().end,
-                       run.size(),
-                       typeface ? typeface->GetFamilyName().c_str() : "null",
-                       glyphIds,
-                       static_cast<int>(run.leftToRight()),
-                       static_cast<int>(run.isPlaceholder()), static_cast<int>(run.isEllipsis()));
-        Emit(line);
+        EmitLine("[TextCrash] run[%zu/%zu]: text[%zu-%zu) cluster[%zu-%zu) glyphs=%zu "
+                 "family=%.64s glyphIds=[%s] ltr=%d placeholder=%d ellipsis=%d",
+                 i, runs.size(), run.textRange().start, run.textRange().end,
+                 run.clusterRange().start, run.clusterRange().end, run.size(),
+                 typeface ? typeface->GetFamilyName().c_str() : "null", glyphIds,
+                 static_cast<int>(run.leftToRight()),
+                 static_cast<int>(run.isPlaceholder()), static_cast<int>(run.isEllipsis()));
     }
     if (runs.size() > static_cast<size_t>(kMaxDumpedRuns)) {
-        (void)snprintf(line, sizeof(line), "[TextCrash] ... %zu more runs truncated",
-                       runs.size() - static_cast<size_t>(kMaxDumpedRuns));
-        Emit(line);
+        EmitLine("[TextCrash] ... %zu more runs truncated",
+                 runs.size() - static_cast<size_t>(kMaxDumpedRuns));
     }
+}
 
-    // Block table: block ranges beyond textLen are a classic root cause for
-    // downstream index confusion.
+// Block table: block ranges beyond textLen are a classic root cause for
+// downstream index confusion.
+void DumpBlockTable(SkSpan<Block> blocks) {
     for (size_t i = 0; i < blocks.size() && i < static_cast<size_t>(kMaxDumpedBlocks); ++i) {
         const Block& block = blocks[i];
-        (void)snprintf(line, sizeof(line),
-                       "[TextCrash] blk[%zu/%zu]: text[%zu-%zu) fontSize=%.1f weight=%d",
-                       i, blocks.size(), block.fRange.start, block.fRange.end,
-                       block.fStyle.getFontSize(),
-                       static_cast<int>(block.fStyle.getFontStyle().GetWeight()));
-        Emit(line);
+        EmitLine("[TextCrash] blk[%zu/%zu]: text[%zu-%zu) fontSize=%.1f weight=%d",
+                 i, blocks.size(), block.fRange.start, block.fRange.end,
+                 block.fStyle.getFontSize(),
+                 static_cast<int>(block.fStyle.getFontStyle().GetWeight()));
     }
     if (blocks.size() > static_cast<size_t>(kMaxDumpedBlocks)) {
-        (void)snprintf(line, sizeof(line), "[TextCrash] ... %zu more blocks truncated",
-                       blocks.size() - static_cast<size_t>(kMaxDumpedBlocks));
-        Emit(line);
+        EmitLine("[TextCrash] ... %zu more blocks truncated",
+                 blocks.size() - static_cast<size_t>(kMaxDumpedBlocks));
     }
+}
 
-    // Line table: the run index range each line believes it owns.
+// Line table: the run index range each line believes it owns.
+void DumpLineTable(SharedTextLineArray& lines) {
     for (int i = 0; i < lines.size() && i < kMaxDumpedLines; ++i) {
         auto lineRuns = lines[i].getLineAllRuns();
         if (lineRuns.empty()) {
-            (void)snprintf(line, sizeof(line), "[TextCrash] line[%d/%d]: no runs",
-                           i, lines.size());
+            EmitLine("[TextCrash] line[%d/%d]: no runs", i, lines.size());
         } else {
-            (void)snprintf(line, sizeof(line), "[TextCrash] line[%d/%d]: runs[%zu-%zu] runCount=%d",
-                           i, lines.size(), lineRuns.front(), lineRuns.back(), lineRuns.size());
+            EmitLine("[TextCrash] line[%d/%d]: runs[%zu-%zu] runCount=%d",
+                     i, lines.size(), lineRuns.front(), lineRuns.back(), lineRuns.size());
         }
-        Emit(line);
     }
     if (lines.size() > kMaxDumpedLines) {
-        (void)snprintf(line, sizeof(line), "[TextCrash] ... %d more lines truncated",
-                       lines.size() - kMaxDumpedLines);
-        Emit(line);
+        EmitLine("[TextCrash] ... %d more lines truncated", lines.size() - kMaxDumpedLines);
     }
+}
 
-    // Tail clusters: runByCluster() reaches run() through cluster->runIndex,
-    // so the last clusters are the most likely source of a bad index.
-    if (!clusters.empty()) {
-        size_t from = clusters.size() > static_cast<size_t>(kMaxDumpedTailClusters)
-                            ? clusters.size() - static_cast<size_t>(kMaxDumpedTailClusters)
-                            : 0;
-        for (size_t i = from; i < clusters.size(); ++i) {
-            const Cluster& cluster = clusters[i];
-            (void)snprintf(line, sizeof(line),
-                           "[TextCrash] cluster[%zu/%zu]: text[%zu-%zu) run=%zu",
-                           i, clusters.size(),
-                           cluster.textRange().start, cluster.textRange().end,
-                           cluster.runIndex());
-            Emit(line);
-        }
+// Tail clusters: runByCluster() reaches run() through cluster->runIndex,
+// so the last clusters are the most likely source of a bad index.
+void DumpTailClusters(SkSpan<Cluster> clusters) {
+    if (clusters.empty()) {
+        return;
     }
+    const size_t from = clusters.size() > static_cast<size_t>(kMaxDumpedTailClusters)
+                              ? clusters.size() - static_cast<size_t>(kMaxDumpedTailClusters)
+                              : 0;
+    for (size_t i = from; i < clusters.size(); ++i) {
+        const Cluster& cluster = clusters[i];
+        EmitLine("[TextCrash] cluster[%zu/%zu]: text[%zu-%zu) run=%zu",
+                 i, clusters.size(), cluster.textRange().start, cluster.textRange().end,
+                 cluster.runIndex());
+    }
+}
+
+// The dump itself: the five sections in a fixed order. Only public/internal
+// getters of ParagraphImpl are used (see each section above).
+void DumpParagraph(ParagraphImpl& paragraph) {
+    DumpSummary(paragraph);
+    DumpRunTable(paragraph.runs());
+    DumpBlockTable(paragraph.styles());
+    DumpLineTable(paragraph.lines());
+    DumpTailClusters(paragraph.clusters());
 }
 
 }  // namespace
@@ -264,11 +286,8 @@ void ReportFatalBounds(const char* where, size_t index, size_t size,
         return;
     }
 
-    char line[kLineSize];
-    (void)snprintf(line, sizeof(line),
-                   "[TextCrash] fatal out-of-bounds access in %s: index(%zu) >= size(%zu)",
-                   where != nullptr ? where : "?", index, size);
-    Emit(line);
+    EmitLine("[TextCrash] fatal out-of-bounds access in %s: index(%zu) >= size(%zu)",
+             where != nullptr ? where : "?", index, size);
 
     DumpParagraph(paragraph);
 }
