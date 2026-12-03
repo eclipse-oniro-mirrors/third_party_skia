@@ -1824,6 +1824,10 @@ bool ParagraphImpl::tryShapeFastPath(OneLineShaper& oneLineShaper) {
     if (fFontCollection->hasThemeFont()) {
         return false;
     }
+    if (this->paragraphStyle().getOrphanCharOptimization() || this->paragraphStyle().getFirstLineIndent() >= 0
+        || !this->paragraphStyle().getTailIndents().empty() || !this->paragraphStyle().getHeadIndents().empty()) {
+        return false;
+    }
     if (fPlaceholders.size() != 1 || fBidiRegions.size() > 1) {
         return false;
     }

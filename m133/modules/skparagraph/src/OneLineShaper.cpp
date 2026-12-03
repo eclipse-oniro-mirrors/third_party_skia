@@ -329,8 +329,7 @@ RSFont OneLineShaper::createConfiguredFont(
     std::shared_ptr<RSTypeface> typeface, const TextStyle& style) {
     RSFont font(typeface, style.getFontSize(), 1, 0);
     font.SetEdging(style.getFontEdging());
-    font.SetHinting(fParagraph->paragraphStyle().hintingIsOn()
-        ? RSDrawing::FontHinting::SLIGHT : RSDrawing::FontHinting::NONE);
+    font.SetHinting(RSDrawing::FontHinting::NONE);
     font.SetSubpixel(true);
     font.SetBaselineSnap(false);
     return font;
@@ -1109,8 +1108,7 @@ bool OneLineShaper::shape() {
                 // Create one more font to try
                 RSFont font(std::move(typeface), block.fStyle.getCorrectFontSize(), 1, 0);
                 font.SetEdging(block.fStyle.getFontEdging());
-                font.SetHinting(fParagraph->paragraphStyle().hintingIsOn()
-                    ? RSDrawing::FontHinting::SLIGHT : RSDrawing::FontHinting::NONE);
+                font.SetHinting(RSDrawing::FontHinting::NONE);
                 font.SetSubpixel(true);
                 font.SetBaselineSnap(false);
 #else
