@@ -219,6 +219,9 @@ struct ParagraphStyle {
     bool ellipsized() const { return !fEllipsis.isEmpty() || !fEllipsisUtf16.empty(); }
     TextAlign effective_align() const;
     bool hintingIsOn() const { return fHintingIsOn; }
+#ifdef ENABLE_TEXT_ENHANCE
+    void setHinting(bool value) { fHintingIsOn = value; }
+#endif
     void turnHintingOff() { fHintingIsOn = false; }
 
     bool getReplaceTabCharacters() const { return fReplaceTabCharacters; }
