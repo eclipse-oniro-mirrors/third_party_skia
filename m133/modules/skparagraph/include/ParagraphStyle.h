@@ -305,9 +305,15 @@ private:
     SkString fEllipsis;
     SkScalar fHeight;
     TextHeightBehavior fTextHeightBehavior;
+#ifdef ENABLE_TEXT_ENHANCE
+    bool fHintingIsOn{false};
+    bool fReplaceTabCharacters{false};
+    bool fApplyRoundingHack{true};
+#else
     bool fHintingIsOn;
     bool fReplaceTabCharacters;
     bool fApplyRoundingHack = true;
+#endif
 #ifdef ENABLE_TEXT_ENHANCE
     bool fTextOverflower;
     skia::textlayout::EllipsisModal fEllipsisModal;
