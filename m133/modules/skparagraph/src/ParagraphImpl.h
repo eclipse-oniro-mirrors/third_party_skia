@@ -382,7 +382,6 @@ public:
     SkScalar clusterUsingAutoSpaceWidth(const Cluster& cluster) const;
     const SkString& getText() const { return fText; }
 #ifdef ENABLE_TEXT_ENHANCE
-    bool hasTabCharacter() const { return fHasTabCharacter; }
     bool hasBorderClusters() const { return fHasBorderClusters; }
 #endif
     void includeFontPadding(bool isFirstLine,
@@ -499,7 +498,18 @@ public:
     bool computeCodeUnitProperties();
 #ifdef ENABLE_TEXT_ENHANCE
     void processCodeUnitsWithEnhancements();
-    void detectTabCharacter();
+    // Writes the '\t' characters back that an earlier indexing pass substituted with spaces,
+    // so that a re-indexing pass starts from the original text and the tabulation flags are
+    // derived once again.
+    void restoreTabCodeUnits();
+    // Collects the code unit offsets where the latest indexing pass substituted tabs with
+    // spaces (mirrors the kTabulation flags), so restoreTabCodeUnits() knows what to restore
+    // before any later re-indexing. replaceTabs is the flag that pass gave SkUnicode - the
+    // exact condition that allowed the substitution, not just the style getter.
+    void collectTabCodeUnitOffsets(bool replaceTabs);
+    // Applies the same text crop (SkString::remove) to the collected tab offsets, so that
+    // createCroppedCopy() keeps them in sync with the cropped text.
+    void removeTabCodeUnitOffsets(size_t offset, size_t length);
 #endif
     void applySpacingAndBuildClusterTable();
     void buildClusterTable();
@@ -709,7 +719,11 @@ private:
     skia_private::TArray<Placeholder, true> fPlaceholders;
     SkString fText;
 #ifdef ENABLE_TEXT_ENHANCE
-    bool fHasTabCharacter{false};
+    // Code unit offsets of the '\t' characters that the latest computeCodeUnitProperties()
+    // pass substituted with spaces (empty when nothing was substituted). fText itself stays
+    // substituted for shaping; the offsets allow any later re-indexing pass to restore the
+    // original characters first, so the layout results stay reproducible.
+    std::vector<TextIndex> fTabCodeUnitOffsets;
     bool fHasBorderClusters{false};
 #endif
 
