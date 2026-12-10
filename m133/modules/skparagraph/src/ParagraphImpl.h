@@ -88,6 +88,16 @@ public:
     // Extracts the shared_ptr for zero-copy return in GetTextLines().
     std::shared_ptr<TextLine> sharedAt(int i) const { return data_[static_cast<size_t>(i)]; }
 
+    template <typename OnFatal>
+    TextLine& at(int i, OnFatal&& onFatal) {
+        return *data_[sk_collection_check_bounds(i, this->size(), onFatal)];
+    }
+
+    template <typename OnFatal>
+    const TextLine& at(int i, OnFatal&& onFatal) const {
+        return *data_[sk_collection_check_bounds(i, this->size(), onFatal)];
+    }
+
     class iterator {
     public:
         using iterator_category = std::forward_iterator_tag;
@@ -326,7 +336,14 @@ public:
     TextIndex findNextGlyphClusterBoundary(TextIndex utf8) const;
     TextIndex findPreviousGlyphClusterBoundary(TextIndex utf8) const;
     size_t getUTF16Index(TextIndex index) const {
+#ifdef ENABLE_TEXT_ENHANCE
+        return fUTF16IndexForUTF8Index.at(index, [this](size_t i, size_t size) {
+            crashdump::ReportFatalBounds("ParagraphImpl::getUTF16Index", i, size,
+                                         const_cast<ParagraphImpl&>(*this));
+        });
+#else
         return fUTF16IndexForUTF8Index[index];
+#endif
     }
 
 #ifdef ENABLE_TEXT_ENHANCE
@@ -457,24 +474,27 @@ public:
     SkSpan<Cluster> clusters(ClusterRange clusterRange);
     Cluster& cluster(ClusterIndex clusterIndex);
     ClusterIndex clusterIndex(TextIndex textIndex) {
+#ifdef ENABLE_TEXT_ENHANCE
+        auto clusterIndex = this->fClustersIndexFromCodeUnit.at(textIndex, [this](size_t index, size_t size) {
+            crashdump::ReportFatalBounds("ParagraphImpl::clusterIndex", index, size, *this);
+        });
+        SkASSERT(clusterIndex != EMPTY_INDEX);
+        return clusterIndex;
+#else
         auto clusterIndex = this->fClustersIndexFromCodeUnit[textIndex];
         SkASSERT(clusterIndex != EMPTY_INDEX);
         return clusterIndex;
+#endif
     }
     Run& run(RunIndex runIndex) {
         SkASSERT(runIndex < SkToSizeT(fRuns.size()));
 #ifdef ENABLE_TEXT_ENHANCE
-        if (runIndex >= static_cast<size_t>(fRuns.size())) {
-            // OHOS: dump the paragraph state before the bounds trap. The dump
-            // returns normally; the trap itself still happens right below in
-            // fRuns[runIndex] (sk_collection_check_bounds), so the crash
-            // semantics and the faultlog stack signature are unchanged. The
-            // paragraph is passed directly, so no scope tracking is needed.
-            crashdump::ReportFatalBounds("ParagraphImpl::run", runIndex,
-                                         static_cast<size_t>(fRuns.size()), *this);
-        }
-#endif
+        return fRuns.at(runIndex, [this](size_t index, size_t size) {
+            crashdump::ReportFatalBounds("ParagraphImpl::run", index, size, *this);
+        });
+#else
         return fRuns[runIndex];
+#endif
     }
 
     Run& runByCluster(ClusterIndex clusterIndex);

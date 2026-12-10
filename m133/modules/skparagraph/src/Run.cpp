@@ -547,10 +547,18 @@ void Run::replaceCompressedGlyphs(size_t glyphStart, size_t oldCount, const Run&
     size_t tail = glyphStart + oldCount;      // first index after replaced region
 
     // --- Save values needed before array modification ---
-    SkScalar startPosX = fPositions[glyphStart].fX;
-    SkScalar startPosY = fPositions[glyphStart].fY;
-    SkScalar oldAdvance = fPositions[tail].fX - startPosX;
-    uint32_t clusterIdx = fClusterIndexes[glyphStart];
+    SkScalar startPosX = fPositions.at(glyphStart, [this](size_t index, size_t size) {
+        crashdump::ReportFatalBounds("Run::replaceCompressedGlyphs", index, size, *fOwner);
+    }).fX;
+    SkScalar startPosY = fPositions.at(glyphStart, [this](size_t index, size_t size) {
+        crashdump::ReportFatalBounds("Run::replaceCompressedGlyphs", index, size, *fOwner);
+    }).fY;
+    SkScalar oldAdvance = fPositions.at(tail, [this](size_t index, size_t size) {
+        crashdump::ReportFatalBounds("Run::replaceCompressedGlyphs", index, size, *fOwner);
+    }).fX - startPosX;
+    uint32_t clusterIdx = fClusterIndexes.at(glyphStart, [this](size_t index, size_t size) {
+        crashdump::ReportFatalBounds("Run::replaceCompressedGlyphs", index, size, *fOwner);
+    });
 
     // --- Step 1: Structural resize + shift in all 5 parallel arrays ---
     // fGlyphs: copy shaped glyph IDs directly
@@ -566,17 +574,31 @@ void Run::replaceCompressedGlyphs(size_t glyphStart, size_t oldCount, const Run&
 
     // --- Step 2: Set cluster indexes for newCount new glyphs ---
     for (size_t i = 0; i < newCount; ++i) {
-        fClusterIndexes[glyphStart + i] = clusterIdx;
+        fClusterIndexes.at(glyphStart + i, [this](size_t index, size_t size) {
+            crashdump::ReportFatalBounds("Run::replaceCompressedGlyphs", index, size, *fOwner);
+        }) = clusterIdx;
     }
 
     // --- Step 3: Recalculate positions for replaced glyphs ---
     // Restore start position, then accumulate advances
-    fPositions[glyphStart].fX = startPosX;
-    fPositions[glyphStart].fY = startPosY;
+    fPositions.at(glyphStart, [this](size_t index, size_t size) {
+        crashdump::ReportFatalBounds("Run::replaceCompressedGlyphs", index, size, *fOwner);
+    }).fX = startPosX;
+    fPositions.at(glyphStart, [this](size_t index, size_t size) {
+        crashdump::ReportFatalBounds("Run::replaceCompressedGlyphs", index, size, *fOwner);
+    }).fY = startPosY;
     for (size_t i = 0; i < newCount; ++i) {
-        fPositions[glyphStart + i + 1].fX =
-            fPositions[glyphStart + i].fX + fGlyphAdvances[glyphStart + i].fX;
-        fPositions[glyphStart + i + 1].fY = startPosY;
+        fPositions.at(glyphStart + i + 1, [this](size_t index, size_t size) {
+            crashdump::ReportFatalBounds("Run::replaceCompressedGlyphs", index, size, *fOwner);
+        }).fX =
+            fPositions.at(glyphStart + i, [this](size_t index, size_t size) {
+                crashdump::ReportFatalBounds("Run::replaceCompressedGlyphs", index, size, *fOwner);
+            }).fX + fGlyphAdvances.at(glyphStart + i, [this](size_t index, size_t size) {
+                crashdump::ReportFatalBounds("Run::replaceCompressedGlyphs", index, size, *fOwner);
+            }).fX;
+        fPositions.at(glyphStart + i + 1, [this](size_t index, size_t size) {
+            crashdump::ReportFatalBounds("Run::replaceCompressedGlyphs", index, size, *fOwner);
+        }).fY = startPosY;
     }
 
     // --- Step 4: Cascade spacing to all subsequent positions (including sentinel) ---
@@ -766,9 +788,15 @@ SkScalar Run::addSpacesEvenly(SkScalar space) {
     }
 #endif
     for (size_t i = 0; i < this->size(); ++i) {
-        fPositions[i].fX += shift;
 #ifdef ENABLE_TEXT_ENHANCE
-        fHalfLetterspacings[i] = space / PARAM_TWO;
+        fPositions.at(i, [this](size_t index, size_t size) {
+            crashdump::ReportFatalBounds("Run::addSpacesEvenly", index, size, *fOwner);
+        }).fX += shift;
+        fHalfLetterspacings.at(i, [this](size_t index, size_t size) {
+            crashdump::ReportFatalBounds("Run::addSpacesEvenly", index, size, *fOwner);
+        }) = space / PARAM_TWO;
+#else
+        fPositions[i].fX += shift;
 #endif
         shift += space;
     }
@@ -777,7 +805,13 @@ SkScalar Run::addSpacesEvenly(SkScalar space) {
         shift -= space / PARAM_TWO;
     }
 #endif
+#ifdef ENABLE_TEXT_ENHANCE
+    fPositions.at(this->size(), [this](size_t index, size_t size) {
+        crashdump::ReportFatalBounds("Run::addSpacesEvenly", index, size, *fOwner);
+    }).fX += shift;
+#else
     fPositions[this->size()].fX += shift;
+#endif
     fAdvance.fX += shift;
     return shift;
 }
@@ -787,8 +821,12 @@ SkScalar Run::addSpacesEvenly(SkScalar space, Cluster* cluster) {
     // Offset all the glyphs in the cluster
     SkScalar shift = 0;
     for (size_t i = cluster->startPos(); i < cluster->endPos(); ++i) {
-        fPositions[i].fX += shift;
-        fHalfLetterspacings[i] = space / PARAM_TWO;
+        fPositions.at(i, [this](size_t index, size_t size) {
+            crashdump::ReportFatalBounds("Run::addSpacesEvenly", index, size, *fOwner);
+        }).fX += shift;
+        fHalfLetterspacings.at(i, [this](size_t index, size_t size) {
+            crashdump::ReportFatalBounds("Run::addSpacesEvenly", index, size, *fOwner);
+        }) = space / PARAM_TWO;
         shift += space;
     }
     if (this->size() == cluster->endPos()) {
@@ -831,9 +869,17 @@ void Run::shift(const Cluster* cluster, SkScalar offset) {
     if (offset == 0) {
         return;
     }
+#ifdef ENABLE_TEXT_ENHANCE
+    for (size_t i = cluster->startPos(); i < cluster->endPos(); ++i) {
+        fPositions.at(i, [this](size_t index, size_t size) {
+            crashdump::ReportFatalBounds("Run::shift", index, size, *fOwner);
+        }).fX += offset;
+    }
+#else
     for (size_t i = cluster->startPos(); i < cluster->endPos(); ++i) {
         fPositions[i].fX += offset;
     }
+#endif
     if (this->size() == cluster->endPos()) {
         // To make calculations easier
         fPositions[cluster->endPos()].fX += offset;
@@ -842,7 +888,13 @@ void Run::shift(const Cluster* cluster, SkScalar offset) {
 
 void Run::extend(const Cluster* cluster, SkScalar offset) {
     // Extend the cluster at the end
+#ifdef ENABLE_TEXT_ENHANCE
+    fPositions.at(cluster->endPos(), [this](size_t index, size_t size) {
+        crashdump::ReportFatalBounds("Run::extend", index, size, *fOwner);
+    }).fX += offset;
+#else
     fPositions[cluster->endPos()].fX += offset;
+#endif
 }
 
 #ifdef ENABLE_TEXT_ENHANCE
@@ -1044,8 +1096,12 @@ SkScalar Cluster::trimmedWidth(size_t pos) const {
 
 SkScalar Run::positionX(size_t pos) const {
 #ifdef ENABLE_TEXT_ENHANCE
-    return posX(pos) + (fJustificationShifts.empty() ? 0 : fJustificationShifts[pos].fY) +
-        (fAutoSpacings.empty() ? 0 : fAutoSpacings[pos].fY);
+    return posX(pos) + (fJustificationShifts.empty() ? 0 : fJustificationShifts.at(pos, [this](size_t index, size_t size) {
+        crashdump::ReportFatalBounds("Run::positionX", index, size, *fOwner);
+    }).fY) +
+        (fAutoSpacings.empty() ? 0 : fAutoSpacings.at(pos, [this](size_t index, size_t size) {
+            crashdump::ReportFatalBounds("Run::positionX", index, size, *fOwner);
+        }).fY);
 #else
     return posX(pos) + (fJustificationShifts.empty() ? 0 : fJustificationShifts[pos].fY);
 #endif

@@ -17,6 +17,10 @@
 #include <math.h>
 #include <algorithm>
 #include <functional>
+
+#ifdef ENABLE_TEXT_ENHANCE
+#include "modules/skparagraph/src/ParagraphCrashDump.h"
+#endif
 #include <limits>
 #include <tuple>
 
@@ -121,8 +125,21 @@ public:
 #else
     SkScalar posX(size_t index) const { return fPositions[index].fX; }
 #endif
+#ifdef ENABLE_TEXT_ENHANCE
+    void addX(size_t index, SkScalar shift) {
+        fPositions.at(index, [this](size_t i, size_t size) {
+            crashdump::ReportFatalBounds("Run::addX", i, size, *fOwner);
+        }).fX += shift;
+    }
+    SkScalar posY(size_t index) const {
+        return fPositions.at(index, [this](size_t i, size_t size) {
+            crashdump::ReportFatalBounds("Run::posY", i, size, *fOwner);
+        }).fY;
+    }
+#else
     void addX(size_t index, SkScalar shift) { fPositions[index].fX += shift; }
     SkScalar posY(size_t index) const { return fPositions[index].fY; }
+#endif
     size_t size() const { return fGlyphs.size(); }
     void setWidth(SkScalar width) { fAdvance.fX = width; }
     void setHeight(SkScalar height) { fAdvance.fY = height; }
@@ -158,7 +175,15 @@ public:
     SkScalar baselineShift() const { return fBaselineShift; }
     PlaceholderStyle* placeholderStyle() const;
     bool isPlaceholder() const { return fPlaceholderIndex != std::numeric_limits<size_t>::max(); }
+#ifdef ENABLE_TEXT_ENHANCE
+    size_t clusterIndex(size_t pos) const {
+        return fClusterIndexes.at(pos, [this](size_t index, size_t size) {
+            crashdump::ReportFatalBounds("Run::clusterIndex", index, size, *fOwner);
+        });
+    }
+#else
     size_t clusterIndex(size_t pos) const { return fClusterIndexes[pos]; }
+#endif
 #ifdef ENABLE_TEXT_ENHANCE
     size_t globalClusterIndex(size_t pos) const;
     void initLimitHeightParam();
@@ -260,7 +285,11 @@ public:
 #ifdef ENABLE_TEXT_ENHANCE
     bool isTrailingSpaceIncluded(const ClusterRange& fTextLineClusterRange,
         const ClusterRange& fTextLineGhostClusterRange) const;
-    SkScalar halfLetterspacing(size_t index) const { return fHalfLetterspacings[index]; }
+    SkScalar halfLetterspacing(size_t index) const {
+        return fHalfLetterspacings.at(index, [this](size_t i, size_t size) {
+            crashdump::ReportFatalBounds("Run::halfLetterspacing", i, size, *fOwner);
+        });
+    }
     SkScalar fAdvanceX() const { return fAdvance.fX; }
     const skia_private::STArray<PARAM_64, SkPoint, true>& getAutoSpacings() const {
         return fAutoSpacings;
@@ -269,7 +298,12 @@ public:
         if (start >= end || fJustificationShifts.empty()) {
             return 0.0;
         }
-        return fJustificationShifts[end - 1].fX - fJustificationShifts[start].fY;
+        return fJustificationShifts.at(end - 1, [this](size_t i, size_t size) {
+                   crashdump::ReportFatalBounds("Run::getJustificationShiftsWidth", i, size, *fOwner);
+               }).fX -
+               fJustificationShifts.at(start, [this](size_t i, size_t size) {
+                   crashdump::ReportFatalBounds("Run::getJustificationShiftsWidth", i, size, *fOwner);
+               }).fY;
     }
     void extendClusterWidth(Cluster* cluster, SkScalar space);
     template<typename Visitor>

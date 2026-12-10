@@ -1062,7 +1062,9 @@ void ParagraphImpl::paint(ParagraphPainter* painter, RSPath* path, SkScalar hOff
     if (fState >= kFormatted) {
         fState = kDrawn;
     }
-    auto& style = fTextStyles[0].fStyle;
+    auto& style = fTextStyles.at(0, [this](size_t index, size_t size) {
+        crashdump::ReportFatalBounds("ParagraphImpl::paint", index, size, *this);
+    }).fStyle;
     float align = 0.0f;
     switch (paragraphStyle().getTextAlign()) {
         case TextAlign::kCenter:
@@ -1523,13 +1525,26 @@ SkScalar Run::calculateWidth(size_t start, size_t end, bool clip) const {
     auto correction = 0.0f;
     if (end > start && !fJustificationShifts.empty()) {
         // This is not a typo: we are using Point as a pair of SkScalars
+#ifdef ENABLE_TEXT_ENHANCE
+        correction = fJustificationShifts.at(end - 1, [this](size_t index, size_t size) {
+                         crashdump::ReportFatalBounds("Run::calculateWidth", index, size, *fOwner);
+                     }).fX -
+                     fJustificationShifts.at(start, [this](size_t index, size_t size) {
+                         crashdump::ReportFatalBounds("Run::calculateWidth", index, size, *fOwner);
+                     }).fY;
+#else
         correction = fJustificationShifts[end - 1].fX -
                      fJustificationShifts[start].fY;
+#endif
     }
 #ifdef ENABLE_TEXT_ENHANCE
     if (end > start && !fAutoSpacings.empty()) {
         // This is not a tyopo: we are using Point as a pair of SkScalars
-        correction += fAutoSpacings[end - 1].fX - fAutoSpacings[start].fY;
+        correction += fAutoSpacings.at(end - 1, [this](size_t index, size_t size) {
+                          crashdump::ReportFatalBounds("Run::calculateWidth", index, size, *fOwner);
+                      }).fX - fAutoSpacings.at(start, [this](size_t index, size_t size) {
+                          crashdump::ReportFatalBounds("Run::calculateWidth", index, size, *fOwner);
+                      }).fY;
     }
 #endif
     return posX(end) - posX(start) + correction;
@@ -1964,7 +1979,9 @@ void ParagraphImpl::positionShapedTextIntoLine(SkScalar maxWidth) {
     // (To think about that, the last condition is not quite right;
     // we should calculate minIntrinsicWidth by soft line breaks.
     // However, it's how it's done in Flutter now)
-    auto& run = this->fRuns[0];
+    auto& run = this->fRuns.at(0, [this](size_t index, size_t size) {
+        crashdump::ReportFatalBounds("ParagraphImpl::positionShapedTextIntoLine", index, size, *this);
+    });
     auto advance = run.advance();
     auto textRange = TextRange(0, this->text().size());
     auto textExcludingSpaces = TextRange(0, fTrailingSpaces);
@@ -1985,7 +2002,9 @@ void ParagraphImpl::positionShapedTextIntoLine(SkScalar maxWidth) {
     ClusterIndex trailingSpaces = fClusters.size();
     do {
         --trailingSpaces;
-        auto& cluster = fClusters[trailingSpaces];
+        auto& cluster = fClusters.at(trailingSpaces, [this](size_t index, size_t size) {
+            crashdump::ReportFatalBounds("ParagraphImpl::positionShapedTextIntoLine", index, size, *this);
+        });
         if (!cluster.isWhitespaceBreak()) {
             ++trailingSpaces;
             break;
@@ -2441,7 +2460,13 @@ std::vector<TextBox> ParagraphImpl::getRectsForRange(unsigned start,
         auto utf8 = fUTF8IndexForUTF16Index[start];
         // If start points to a trailing surrogate, skip it
         if (start > 0 && fUTF8IndexForUTF16Index[start - 1] == utf8) {
+#ifdef ENABLE_TEXT_ENHANCE
+            utf8 = fUTF8IndexForUTF16Index.at(start + 1, [this](size_t index, size_t size) {
+                crashdump::ReportFatalBounds("ParagraphImpl::getRectsForRange", index, size, *this);
+            });
+#else
             utf8 = fUTF8IndexForUTF16Index[start + 1];
+#endif
         }
         text.start = this->findNextGraphemeBoundary(utf8);
     }
@@ -2577,20 +2602,24 @@ SkSpan<const char> ParagraphImpl::text(TextRange textRange) {
 SkSpan<Cluster> ParagraphImpl::clusters(ClusterRange clusterRange) {
     SkASSERT(clusterRange.start < SkToSizeT(fClusters.size()) &&
              clusterRange.end <= SkToSizeT(fClusters.size()));
+#ifdef ENABLE_TEXT_ENHANCE
+    return SkSpan<Cluster>(&fClusters.at(clusterRange.start, [this](size_t index, size_t size) {
+        crashdump::ReportFatalBounds("ParagraphImpl::clusters", index, size, *this);
+    }), clusterRange.width());
+#else
     return SkSpan<Cluster>(&fClusters[clusterRange.start], clusterRange.width());
+#endif
 }
 
 Cluster& ParagraphImpl::cluster(ClusterIndex clusterIndex) {
     SkASSERT(clusterIndex < SkToSizeT(fClusters.size()));
 #ifdef ENABLE_TEXT_ENHANCE
-    if (clusterIndex >= static_cast<size_t>(fClusters.size())) {
-        // OHOS: dump paragraph state before the SkTArray bounds trap below
-        // (crash semantics unchanged). See ParagraphCrashDump.h.
-        crashdump::ReportFatalBounds("ParagraphImpl::cluster", clusterIndex,
-                                     static_cast<size_t>(fClusters.size()), *this);
-    }
-#endif
+    return fClusters.at(clusterIndex, [this](size_t index, size_t size) {
+        crashdump::ReportFatalBounds("ParagraphImpl::cluster", index, size, *this);
+    });
+#else
     return fClusters[clusterIndex];
+#endif
 }
 
 Run& ParagraphImpl::runByCluster(ClusterIndex clusterIndex) {
@@ -2601,20 +2630,24 @@ Run& ParagraphImpl::runByCluster(ClusterIndex clusterIndex) {
 SkSpan<Block> ParagraphImpl::blocks(BlockRange blockRange) {
     SkASSERT(blockRange.start < SkToSizeT(fTextStyles.size()) &&
              blockRange.end <= SkToSizeT(fTextStyles.size()));
+#ifdef ENABLE_TEXT_ENHANCE
+    return SkSpan<Block>(&fTextStyles.at(blockRange.start, [this](size_t index, size_t size) {
+        crashdump::ReportFatalBounds("ParagraphImpl::blocks", index, size, *this);
+    }), blockRange.width());
+#else
     return SkSpan<Block>(&fTextStyles[blockRange.start], blockRange.width());
+#endif
 }
 
 Block& ParagraphImpl::block(BlockIndex blockIndex) {
     SkASSERT(blockIndex < SkToSizeT(fTextStyles.size()));
 #ifdef ENABLE_TEXT_ENHANCE
-    if (blockIndex >= static_cast<size_t>(fTextStyles.size())) {
-        // OHOS: dump paragraph state before the SkTArray bounds trap below
-        // (crash semantics unchanged). See ParagraphCrashDump.h.
-        crashdump::ReportFatalBounds("ParagraphImpl::block", blockIndex,
-                                     static_cast<size_t>(fTextStyles.size()), *this);
-    }
-#endif
+    return fTextStyles.at(blockIndex, [this](size_t index, size_t size) {
+        crashdump::ReportFatalBounds("ParagraphImpl::block", index, size, *this);
+    });
+#else
     return fTextStyles[blockIndex];
+#endif
 }
 
 void ParagraphImpl::setState(InternalState state) {
@@ -3168,7 +3201,9 @@ bool ParagraphImpl::getGlyphClusterAt(TextIndex codeUnitIndex, GlyphClusterInfo*
             continue;
         }
         for (auto c = line.clustersWithSpaces().start; c < line.clustersWithSpaces().end; ++c) {
-            auto& cluster = fClusters[c];
+            auto& cluster = fClusters.at(c, [this](size_t index, size_t size) {
+                crashdump::ReportFatalBounds("ParagraphImpl::getGlyphClusterAt", index, size, *this);
+            });
             if (cluster.contains(codeUnitIndex)) {
                 std::vector<TextBox> boxes;
                 line.getRectsForRange(cluster.textRange(),
@@ -3268,7 +3303,16 @@ bool ParagraphImpl::getGlyphInfoAtUTF16Offset(size_t codeUnitIndex, GlyphInfo* g
     if (glyphInfo && !boxes.empty()) {
         *glyphInfo = {
             boxes[0].rect,
+#ifdef ENABLE_TEXT_ENHANCE
+            { fUTF16IndexForUTF8Index.at(startIndex, [this](size_t index, size_t size) {
+                  crashdump::ReportFatalBounds("ParagraphImpl::getGlyphInfoAtUTF16Offset", index, size, *this);
+              }),
+              fUTF16IndexForUTF8Index.at(endIndex, [this](size_t index, size_t size) {
+                  crashdump::ReportFatalBounds("ParagraphImpl::getGlyphInfoAtUTF16Offset", index, size, *this);
+              }) },
+#else
             { fUTF16IndexForUTF8Index[startIndex], fUTF16IndexForUTF8Index[endIndex] },
+#endif
             boxes[0].direction,
             glyphCluster.run().isEllipsis(),
         };

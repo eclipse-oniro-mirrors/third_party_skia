@@ -13,13 +13,9 @@
  * limitations under the License.
  */
 
-// Implementation of the crash-time paragraph state dump declared in
-// ParagraphCrashDump.h (see that header for the rationale). ParagraphImpl
-// keeps only the accessor prechecks (run()/cluster()/block()) that call
-// ReportFatalBounds() right before the trapping access; everything on the
-// fatal path lives here. Core skia is not involved: the trap still comes
-// from the original fRuns[i]/fClusters[i]/fTextStyles[i] access after the
-// dump returns.
+// The crash-time paragraph state dump declared in ParagraphCrashDump.h
+// (see that header for the rationale). This code runs while the process is
+// dying, so it sticks to fixed buffers and best-effort reads.
 
 #ifdef ENABLE_TEXT_ENHANCE
 
@@ -40,36 +36,18 @@ namespace textlayout {
 
 // ============================================================================
 // OHOS: crash-time paragraph state dump (see ParagraphCrashDump.h).
-//
-// sk_collection_check_bounds (SkAssert.h) traps the process on any
-// SkTArray/SkSpan index OOB without printing anything in release builds.
-// The accessor prechecks in ParagraphImpl (run()/cluster()/block()) call
-// ReportFatalBounds() right before the trapping access, so hilog around the
-// crash carries enough data to reproduce the failure: text digest, every
-// layout-affecting property of the paragraph style (incl. strut and default
-// text style) and of each block's text style, run/cluster/block/line tables
-// (runs carry the font matching result: family name + glyph IDs), counts
-// and the state-machine phase.
-//
-// Constraints for this code (fatal path, process about to die):
-//  - re-entrancy suppressed (a precheck hit while a dump is in flight must
-//    not start a second dump);
-//  - only fixed stack buffers and the securec formatters are used (no
-//    ostringstream / std::string of our own, nothing that depends on
-//    further allocation; the per-run family name lookup is the one
-//    deliberate exception — best effort, the trap ends the process anyway);
-//  - reads of paragraph data are best effort: if the data itself is corrupt
-//    the dump may die too, which is acceptable (faultlogger still captures
-//    the original SIGILL stack).
+// This code runs on the way into a fatal trap, so:
+//  - a dump already in flight must not start a second one;
+//  - no allocations of our own (fixed buffers + securec formatters; the
+//    family-name lookup is the one exception, best effort);
+//  - paragraph reads are best effort — if the data is corrupt the dump may
+//    crash too, the faultlogger still gets the original stack.
 // ============================================================================
 namespace crashdump {
 
 namespace {
 
-// Re-entrancy guard: the dump itself walks the paragraph's collections, so a
-// precheck hit while a dump is already in flight must not produce a second
-// dump. Intentionally never reset: the caller traps right after the dump, and
-// any bounds failure raised by the dump itself must not report again.
+// One dump at a time. Never reset — the caller traps right after anyway.
 std::atomic<bool>& Dumping() {
     static std::atomic<bool> dumping{false};
     return dumping;
@@ -96,9 +74,8 @@ const char* StateName(InternalState state) {
     }
 }
 
-// FNV-1a over (at most) the first kTextDigestBytes bytes: correlates dumps
-// of the same text without printing it (privacy: the raw text never appears
-// in the dump; the per-run font matching results below stand in for it).
+// Hash of the text (capped window): same text, same hash, without printing
+// the text itself.
 uint32_t TextDigest(const char* text, size_t length) {
     uint32_t hash = 2166136261u;
     size_t limit = length < kTextDigestBytes ? length : kTextDigestBytes;
@@ -116,15 +93,8 @@ void Emit(const char* line) {
     (void)fflush(stderr);
 }
 
-// One formatted dump line, emitted through Emit(). vsnprintf_s is the
-// securec replacement for the banned snprintf (secure-coding standard;
-// same library as the memmove_s use in Run.cpp): with count = destMax - 1
-// the buffer always ends up NUL-terminated, and should the formatted line
-// ever exceed kLineSize, vsnprintf_s keeps the fitting prefix in it.
-// Every format string below feeds clamped values (numbers are bounded by
-// their printf conversions, strings by precision or by a bounded source
-// buffer), so the output always fits; the prefix fallback is best effort,
-// like every read on this path.
+// One formatted dump line. Uses the securec formatter; if a line ever
+// outgrows kLineSize the fitting prefix is kept.
 void EmitLine(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 
 void EmitLine(const char* fmt, ...) {
@@ -136,15 +106,8 @@ void EmitLine(const char* fmt, ...) {
     Emit(line);
 }
 
-// Renders the first kMaxDumpedGlyphIds shaped glyph IDs of the run as a
-// space separated list (with "..." when truncated) into out (NUL
-// terminated). Together with the run's family name this is the font
-// matching result: the typeface the shaper resolved the run's text to and
-// the glyph IDs it produced for it.
-// A glyph id is a SkGlyphID (uint16_t), at most "65535 " per id, so the
-// glyphIds buffer always holds the whole capped list; the remaining-room
-// check before each snprintf_s keeps it below the bound, and a negative
-// return (unreachable failure) keeps the prefix written so far.
+// The run's first glyph IDs as a space separated list (capped, "..." when
+// truncated). With the family name this is the font matching result.
 void FormatGlyphIds(const Run& run, char* out, size_t outSize) {
     constexpr size_t kGlyphIdBytes = 8;  // "65535 " + NUL, with margin
     size_t written = 0;
@@ -168,11 +131,7 @@ void FormatGlyphIds(const Run& run, char* out, size_t outSize) {
     }
 }
 
-// Renders a font family request list as '|' separated names (with "..."
-// when not all names fit) into out (NUL terminated). The families are the
-// font matching priority input; the run table shows the resolved family.
-// A name is only written when it fits in full, so snprintf_s never
-// truncates and a negative return (unreachable failure) keeps the prefix.
+// The requested family list as 'a|b|c' ("..." when truncated).
 void FormatFontFamilies(const std::vector<SkString>& families, char* out, size_t outSize) {
     size_t written = 0;
     size_t dumped = 0;
@@ -198,15 +157,10 @@ void FormatFontFamilies(const std::vector<SkString>& families, char* out, size_t
 }
 
 // --- style dump ------------------------------------------------------------
-// 'tag' identifies the style owner in the output ("style.default",
-// "blk[3]"). Only properties that influence the shaping/layout result are
-// printed; paint-only inputs (color, decoration, shadows, backgrounds) are
-// deliberately left out.
+// 'tag' names the style owner ("style.default", "blk[3]"). Only properties
+// that change shaping/layout are printed, no paint-only inputs.
 
-// Font matching inputs of a text style: the requested family priority list,
-// explicitly registered typefaces (OHOS: they take precedence over the
-// families), size/weight/width/slant, shaping features, font variation
-// coordinates and the locale.
+// Font matching inputs of a text style.
 void DumpTextStyleFont(const char* tag, const TextStyle& style) {
     char families[kFamiliesBytes];
     FormatFontFamilies(style.getFontFamilies(), families, sizeof(families));
@@ -221,11 +175,7 @@ void DumpTextStyleFont(const char* tag, const TextStyle& style) {
              style.getLocale().c_str());
 }
 
-// Line metrics inputs of a text style: letter/word spacing (advance
-// modification), the height multiplier and its inputs/clamps, vertical
-// shifts, baseline choice, fake bold (OneLineShaper maps it to
-// Font::SetEmbolden, which changes advances), custom symbol handling and
-// the placeholder marker.
+// Line metrics inputs of a text style.
 void DumpTextStyleMetrics(const char* tag, const TextStyle& style) {
     EmitLine("[TextCrash] %s metrics: letterSpacing=%.2f wordSpacing=%.2f height=%.2f "
              "heightOverride=%d halfLeading=%d minLH=%g maxLH=%g lhStyle=%d badge=%d "
@@ -248,10 +198,7 @@ void DumpTextStyle(const char* tag, const TextStyle& style) {
     DumpTextStyleMetrics(tag, style);
 }
 
-// Layout-affecting paragraph style properties: line limits and ellipsis
-// (incl. OHOS ellipsis modality), alignment and direction, height
-// multiplier, text height behavior and the OHOS layout behavior switches.
-// Indent vectors print their size and first element.
+// Layout-affecting paragraph style properties.
 void DumpParagraphStyle(const ParagraphStyle& style) {
     const auto& headIndents = style.getHeadIndents();
     const auto& tailIndents = style.getTailIndents();
@@ -290,9 +237,7 @@ void DumpParagraphStyle(const ParagraphStyle& style) {
              static_cast<int>(style.getTextTab().alignment), style.getTextTab().location);
 }
 
-// Strut: when enabled it forces the metrics of every line; the strut font
-// request (families + weight/width/slant) drives the strut font matching
-// and the word break / line break strategy choices shape line breaking.
+// Strut: forces the metrics of every line when enabled.
 void DumpStrutStyle(const StrutStyle& strut) {
     char families[kFamiliesBytes];
     FormatFontFamilies(strut.getFontFamilies(), families, sizeof(families));
@@ -311,14 +256,9 @@ void DumpStrutStyle(const StrutStyle& strut) {
 }
 
 // --- dump sections ---------------------------------------------------------
-// Each section prints only what its own lines need, and every loop is
-// bounded, so a healthy paragraph produces a bounded, deterministic report
-// (a corrupted one may crash inside; acceptable, see the block comment
-// above).
+// Every loop below is bounded, so the report has a fixed size cap.
 
-// Identity, state, text digest and the five table counts.
-// The non-const internal accessors below are intentional: they are the
-// only public way to reach these tables from outside the class.
+// Identity, state, text digest and the table counts.
 void DumpSummary(ParagraphImpl& paragraph) {
     const auto text = paragraph.text();
     EmitLine("[TextCrash] paragraph=%p state=%s textLen=%zu digest=0x%08x",
@@ -332,12 +272,9 @@ void DumpSummary(ParagraphImpl& paragraph) {
              paragraph.lineNumber(), paragraph.getLayoutRawWidth());
 }
 
-// Run table: text/cluster ranges reveal a runIndex that fell off the end
-// (e.g. a stale cluster->runIndex after fRuns was rebuilt). family and
-// glyphIds are the font matching result for the run's text: the family
-// the shaper resolved it to and the glyph IDs it produced. GetFamilyName
-// allocates (std::string) — the one deliberate exception to the
-// no-allocation constraint, best effort like every paragraph read here.
+// Run table: the ranges reveal a stale runIndex; family + glyphIds are the
+// font matching result. GetFamilyName allocates — the one exception to the
+// no-allocation rule, best effort.
 void DumpRunTable(SkSpan<Run> runs) {
     for (size_t i = 0; i < runs.size() && i < static_cast<size_t>(kMaxDumpedRuns); ++i) {
         const Run& run = runs[i];
@@ -358,10 +295,8 @@ void DumpRunTable(SkSpan<Run> runs) {
     }
 }
 
-// Block table: block ranges beyond textLen are a classic root cause for
-// downstream index confusion. Each block's full layout-affecting style is
-// dumped (font matching inputs + line metrics inputs); blocks sharing a
-// style repeat it, which is accepted for the sake of locality.
+// Block table: ranges beyond textLen are a classic root cause of later
+// index confusion.
 void DumpBlockTable(SkSpan<Block> blocks) {
     for (size_t i = 0; i < blocks.size() && i < static_cast<size_t>(kMaxDumpedBlocks); ++i) {
         const Block& block = blocks[i];
@@ -394,7 +329,7 @@ void DumpLineTable(SharedTextLineArray& lines) {
 }
 
 // Tail clusters: runByCluster() reaches run() through cluster->runIndex,
-// so the last clusters are the most likely source of a bad index.
+// so the last clusters are the likeliest source of a bad index.
 void DumpTailClusters(SkSpan<Cluster> clusters) {
     if (clusters.empty()) {
         return;
@@ -410,8 +345,7 @@ void DumpTailClusters(SkSpan<Cluster> clusters) {
     }
 }
 
-// The dump itself: the sections in a fixed order. Only public/internal
-// getters of ParagraphImpl are used (see each section above).
+// The dump itself: fixed section order.
 void DumpParagraph(ParagraphImpl& paragraph) {
     DumpSummary(paragraph);
     const auto& style = paragraph.paragraphStyle();
@@ -429,8 +363,7 @@ void DumpParagraph(ParagraphImpl& paragraph) {
 void ReportFatalBounds(const char* where, size_t index, size_t size,
                        ParagraphImpl& paragraph) {
     if (Dumping().exchange(true)) {
-        // A dump is already in flight: the original report wins, and the
-        // trap that follows ends the process anyway.
+        // A dump is already in flight — the first one wins.
         return;
     }
 

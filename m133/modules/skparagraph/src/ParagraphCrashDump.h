@@ -16,36 +16,25 @@
 #ifndef ParagraphCrashDump_DEFINED
 #define ParagraphCrashDump_DEFINED
 
-// OHOS extension: crash-time paragraph state dump for skparagraph.
+// OHOS: crash-time dump of the paragraph state for skparagraph.
 //
-// Background: every SkTArray/SkSpan/SkTDArray operator[] goes through
-// sk_collection_check_bounds (include/private/base/SkAssert.h), which traps
-// the process on an out-of-bounds index with no diagnostics at all in release
-// builds. ParagraphImpl::run(RunIndex) is the typical entry into that path.
+// An out-of-bounds SkTArray access in a release build crashes with no
+// clue about the text or styles that caused it. So the skparagraph
+// accessors (run(), cluster(), block(), clusterIndex(), getUTF16Index(),
+// the Run glyph tables, the clusterization writes, ...) fetch elements
+// with at(index, hook) instead of plain indexing: on a bad index the hook
+// — the dump declared here — writes the text digest, all layout-affecting
+// styles, the run/cluster/block/line tables and the counts to
+// hilog/stderr, and the process then crashes exactly as it would have
+// without the dump (same trap, same stack signature). The happy path is
+// not slower: at(index, hook) performs the same single bounds check plain
+// operator[] always did, the hook only runs on the bad path.
 //
-// This header declares the dump called by the accessor prechecks in
-// ParagraphImpl (run(), cluster(), block(); runByCluster() funnels through
-// the first two). When one of these funnel points is about to index out of
-// bounds, the paragraph's state is dumped to hilog and stderr right before
-// the trapping access, so the fault log around the crash carries the data
-// needed to reproduce the failure: text digest, every layout-affecting
-// property of the paragraph style (incl. strut and default text style)
-// and of each block's text style, run/cluster/block/line tables (runs
-// carry the font matching result: family name + glyph IDs), counts and
-// the internal state-machine phase.
-//
-// The whole mechanism lives inside the skparagraph module; core skia is not
-// involved and stays untouched. Crash semantics are unchanged: the offending
-// fRuns[i]/fClusters[i]/fTextStyles[i] access still happens right after the
-// dump returns, with the same index at the same place, so the faultlog stack
-// signature is exactly what it would be without this feature. The prechecks
-// cover the funnel points where stale cross-table indexes (cluster->runIndex,
-// textIndex->clusterIndex, blockIndex) surface; other direct indexing sites
-// in skparagraph are not covered and can be given the same precheck pattern
-// one by one as field data demands.
-//
-// Cost on the happy path: one predictable compare+branch in the hot
-// accessors.
+// Core skia only gains two #ifdef'd overloads — sk_collection_check_bounds
+// with a hook in SkAssert.h and at() with a hook in SkTArray.h — so builds
+// without ENABLE_TEXT_ENHANCE are unchanged. Sites that already handle a
+// bad index gracefully (e.g. Run::posX) and SkSpan indexing (no at()
+// there) are not hooked.
 
 #ifdef ENABLE_TEXT_ENHANCE
 
@@ -58,11 +47,9 @@ class ParagraphImpl;
 
 namespace crashdump {
 
-// Dumps 'paragraph' for a fatal out-of-bounds collection access, then
-// returns. The caller is expected to trap immediately afterwards in the
-// crashing access itself; the crash is not prevented by design. Re-entrant
-// calls are suppressed, so a precheck hit while a dump is already in flight
-// does not produce a second dump.
+// Dumps 'paragraph' for a fatal out-of-bounds access, then returns — the
+// caller traps right after, the dump never prevents the crash. A call
+// while a dump is already running is ignored.
 void ReportFatalBounds(const char* where, size_t index, size_t size,
                        ParagraphImpl& paragraph);
 
