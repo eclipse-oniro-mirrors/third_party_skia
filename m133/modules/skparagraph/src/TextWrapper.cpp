@@ -12,6 +12,7 @@
 #include "include/DartTypes.h"
 #include "log.h"
 #include "modules/skparagraph/include/Hyphenator.h"
+#include "modules/skparagraph/include/TextGlobalConfig.h"
 #include "modules/skparagraph/src/TextTabAlign.h"
 #include "TextParameter.h"
 #include "src/base/SkUTF.h"
@@ -24,6 +25,7 @@ namespace textlayout {
 namespace {
 #ifdef ENABLE_TEXT_ENHANCE
 constexpr SkUnichar INVALID_UNICODE = 0;
+constexpr SkUnichar HYPHEN_UNI_CHAR = 0x002D;
 
 // Get the Unicode character corresponding to the Cluster
 SkUnichar getClusterUnicode(const Cluster* cluster)
@@ -483,6 +485,13 @@ void TextWrapper::matchHyphenResult(const std::vector<uint8_t>& result, Paragrap
     }
 }
 
+SkScalar getUnicodeWidth(const RSFont& font, SkUnichar uni) {
+    SkGlyphID glyphId = font.UnicharToGlyph(uni);
+    SkScalar width = 0;
+    font.GetWidths(&glyphId, 1, &width);
+    return width;
+}
+
 size_t TextWrapper::tryBreakWord(Cluster *startCluster, Cluster *endOfClusters,
                                  SkScalar widthBeforeCluster, SkScalar maxWidth)
 {
@@ -497,14 +506,18 @@ size_t TextWrapper::tryBreakWord(Cluster *startCluster, Cluster *endOfClusters,
             endPos = next->textRange().end;
         }
     }
-
-    // Using end position cluster height as an estimate for reserved hyphen width
-    // hyphen may not be shaped at this point. End pos may be non-drawable, so prefer
-    // previous glyph before break
+    // The hyphen style is the same as the last cluster before break, so use its font
+    // to measure the hyphen width when the accurate hyphen width metadata is enabled;
+    // otherwise fall back to using the end position cluster height as an estimate for
+    // the reserved hyphen width (hyphen may not be shaped at this point. End pos may
+    // be non-drawable, so prefer previous glyph before break)
     auto mappedEnd = owner->fClustersIndexFromCodeUnit.at(endPos, [owner](size_t index, size_t size) {
         crashdump::ReportFatalBounds("TextWrapper::tryBreakWord", index, size, *owner);
     });
-    auto len = widthBeforeCluster + owner->cluster(mappedEnd > 0 ? mappedEnd - 1 : 0).height();
+    Cluster& endCluster = owner->cluster(mappedEnd > 0 ? mappedEnd - 1 : 0);
+    SkScalar hyphenWidth = TextGlobalConfig::IsAccurateHyphenWidthEnabled() ?
+        getUnicodeWidth(endCluster.font(), HYPHEN_UNI_CHAR) : endCluster.height();
+    auto len = widthBeforeCluster + hyphenWidth;
     // ToDo: We can stop here based on hyhpenation frequency setting
     // but there is no need to proceed with hyphenation if we don't have space for even hyphen
     if (std::isnan(len) || len >= maxWidth) {
@@ -992,36 +1005,6 @@ std::vector<SkScalar> TextWrapper::generateBalancedLayoutWidths() {
         }
     }
     return balancedWidths;
-}
-
-std::vector<uint8_t> TextWrapper::findBreakPositions(Cluster* startCluster,
-                                                     Cluster* endOfClusters,
-                                                     SkScalar widthBeforeCluster,
-                                                     SkScalar maxWidth) {
-    auto startPos = startCluster->textRange().start;
-    auto endPos = startPos;
-    auto owner = startCluster->getOwner();
-    for (auto next = startCluster + 1; next < endOfClusters; next++) {
-        // find the end boundary of current word (hard/soft/whitespace break)
-        if (next->isWhitespaceBreak() || next->isHardBreak()) {
-            break;
-        }
-        endPos = next->textRange().end;
-    }
-
-    // Using end position cluster height as an estimate for reserved hyphen width
-    // hyphen may not be shaped at this point. End pos may be non-drawable, so prefer
-    // previous glyph before break
-    auto mappedEnd = owner->fClustersIndexFromCodeUnit[endPos];
-    auto len = widthBeforeCluster + owner->cluster(mappedEnd > 0 ? mappedEnd - 1 : 0).height();
-    // ToDo: We can stop here based on hyhpenation frequency setting
-    // but there is no need to proceed with hyphenation if we don't have space for even hyphen
-    if (std::isnan(len) || len >= maxWidth) {
-        return std::vector<uint8_t>{};
-    }
-
-    auto locale = owner->paragraphStyle().getTextStyle().getLocale();
-    return Hyphenator::getInstance().findBreakPositions(locale, owner->fText, startPos, endPos);
 }
 
 void TextWrapper::pushToWordStretches() {

@@ -388,10 +388,6 @@ private:
 
     static void matchHyphenResult(const std::vector<uint8_t>& result, ParagraphImpl* owner, size_t& pos,
                                   SkScalar maxWidth, SkScalar length);
-    static std::vector<uint8_t> findBreakPositions(Cluster* startCluster,
-                                                   Cluster* endOfClusters,
-                                                   SkScalar widthBeforeCluster,
-                                                   SkScalar maxWidth);
     void initParent(ParagraphImpl* parent) { fParent = parent; }
     void pushToWordStretches();
     void pushToWordStretchesBatch();

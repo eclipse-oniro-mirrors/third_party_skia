@@ -32,8 +32,10 @@ ParagraphStyle::ParagraphStyle() {
     fLinesLimit = std::numeric_limits<size_t>::max();
     fHeight = 1;
     fTextHeightBehavior = TextHeightBehavior::kAll;
+#ifndef ENABLE_TEXT_ENHANCE
     fHintingIsOn = true;
     fReplaceTabCharacters = false;
+#endif
 }
 
 TextAlign ParagraphStyle::effective_align() const {

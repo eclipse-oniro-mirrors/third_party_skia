@@ -219,6 +219,9 @@ struct ParagraphStyle {
     bool ellipsized() const { return !fEllipsis.isEmpty() || !fEllipsisUtf16.empty(); }
     TextAlign effective_align() const;
     bool hintingIsOn() const { return fHintingIsOn; }
+#ifdef ENABLE_TEXT_ENHANCE
+    void setHinting(bool value) { fHintingIsOn = value; }
+#endif
     void turnHintingOff() { fHintingIsOn = false; }
 
     bool getReplaceTabCharacters() const { return fReplaceTabCharacters; }
@@ -305,9 +308,15 @@ private:
     SkString fEllipsis;
     SkScalar fHeight;
     TextHeightBehavior fTextHeightBehavior;
+#ifdef ENABLE_TEXT_ENHANCE
+    bool fHintingIsOn{false};
+    bool fReplaceTabCharacters{false};
+    bool fApplyRoundingHack{true};
+#else
     bool fHintingIsOn;
     bool fReplaceTabCharacters;
     bool fApplyRoundingHack = true;
+#endif
 #ifdef ENABLE_TEXT_ENHANCE
     bool fTextOverflower;
     skia::textlayout::EllipsisModal fEllipsisModal;

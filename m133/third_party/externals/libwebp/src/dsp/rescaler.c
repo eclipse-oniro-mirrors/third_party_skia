@@ -26,8 +26,62 @@
 //------------------------------------------------------------------------------
 // Row import
 
+void WebPRescalerImportRowExpand_1Channel(WebPRescaler* const wrk, const uint8_t* src)
+{
+  const int x_out_max = wrk->dst_width;
+  assert(!WebPRescalerInputDone(wrk));
+  assert(wrk->x_expand);
+  int x_in = 1, x_out = 0;
+  int accum = wrk->x_add;
+  const int x_add = wrk->x_add, x_sub = wrk->x_sub;
+  rescaler_t* frow = wrk->frow;
+  const uint8_t* src_ptr = src;
+
+  rescaler_t left = src_ptr[0];
+  rescaler_t right = (wrk->src_width > 1) ? src_ptr[1] : left;
+
+  for(; x_out + 4 <= x_out_max; x_out += 4) {
+    frow[x_out] = right * x_add + (left - right) * accum;
+    accum -= x_sub;
+    if(accum < 0) {left = right; ++x_in; right = src_ptr[x_in]; accum += x_add;}
+
+    frow[x_out + 1] = right * x_add + (left - right) * accum;
+    accum -= x_sub;
+    if(accum < 0) {left = right; ++x_in; right = src_ptr[x_in]; accum += x_add;}
+    
+    frow[x_out + 2] = right * x_add + (left - right) * accum;
+    accum -= x_sub;
+    if(accum < 0) {left = right; ++x_in; right = src_ptr[x_in]; accum += x_add;}
+    
+    frow[x_out + 3] = right * x_add + (left - right) * accum;
+    if (x_out + 4 < x_out_max) {
+      accum -= x_sub;
+      if(accum < 0) {
+        left = right; ++x_in; assert(x_in < wrk->src_width);
+        right = src_ptr[x_in]; accum += x_add;
+      }
+    }
+  }
+  while (x_out < x_out_max) {
+    frow[x_out] = right * x_add + (left - right) * accum;
+    ++x_out;
+    if (x_out < x_out_max) {
+      accum -= x_sub;
+      if(accum < 0) {
+        left = right; ++x_in; assert(x_in < wrk->src_width);
+        right = src_ptr[x_in]; accum += x_add;
+      }
+    }
+  }
+  assert(x_sub == 0 || accum == 0);
+}
+
 void WebPRescalerImportRowExpand_C(WebPRescaler* const wrk,
                                    const uint8_t* src) {
+  if (wrk->num_channels == 1) {
+    WebPRescalerImportRowExpand_1Channel(wrk, src);
+    return;
+  }
   const int x_stride = wrk->num_channels;
   const int x_out_max = wrk->dst_width * wrk->num_channels;
   int channel;
@@ -59,8 +113,67 @@ void WebPRescalerImportRowExpand_C(WebPRescaler* const wrk,
   }
 }
 
+void WebPRescalerImportRowShrink_1Channel(WebPRescaler* const wrk, const uint8_t* src)
+{
+  assert(!WebPRescalerInputDone(wrk));
+  assert(!wrk->x_expand);
+  const int x_out_max = wrk->dst_width;
+  const int x_add = wrk->x_add, x_sub = wrk->x_sub;
+  const uint32_t fx_scale = wrk->fx_scale;
+  rescaler_t* frow = wrk->frow;
+  const uint8_t* src_ptr = src;
+  uint32_t sum = 0, base = 0;
+  int accum = 0, x_out = 0;
+  rescaler_t frac;
+
+  for(; x_out + 4 <= x_out_max; x_out += 4) {
+    base = 0;
+    accum += x_add;
+    while (accum > 0) {accum -= x_sub; base = *src_ptr++; sum += base;}
+    frac = base * (-accum);
+    frow[x_out] = sum * x_sub - frac;
+    sum = (int)MULT_FIX(frac, fx_scale);
+
+    base = 0;
+    accum += x_add;
+    while (accum > 0) {accum -= x_sub; base = *src_ptr++; sum += base;}
+    frac = base * (-accum);
+    frow[x_out + 1] = sum * x_sub - frac;
+    sum = (int)MULT_FIX(frac, fx_scale);
+    
+    base = 0;
+    accum += x_add;
+    while (accum > 0) {accum -= x_sub; base = *src_ptr++; sum += base;}
+    frac = base * (-accum);
+    frow[x_out + 2] = sum * x_sub - frac;
+    sum = (int)MULT_FIX(frac, fx_scale);
+
+    base = 0;
+    accum += x_add;
+    while (accum > 0) {accum -= x_sub; base = *src_ptr++; sum += base;}
+    frac = base * (-accum);
+    frow[x_out + 3] = sum * x_sub - frac;
+    sum = (int)MULT_FIX(frac, fx_scale);
+  }
+
+  while (x_out < x_out_max) {
+    base = 0;
+    accum += x_add;
+    while (accum > 0) {accum -= x_sub; base = *src_ptr++; sum += base;}
+    frac = base * (-accum);
+    frow[x_out] = sum * x_sub - frac;
+    sum = (int)MULT_FIX(frac, fx_scale);
+    ++x_out;
+  }
+  assert(accum == 0);
+}
+
 void WebPRescalerImportRowShrink_C(WebPRescaler* const wrk,
                                    const uint8_t* src) {
+  if (wrk->num_channels == 1) {
+    WebPRescalerImportRowShrink_1Channel(wrk, src);
+    return;
+  }
   const int x_stride = wrk->num_channels;
   const int x_out_max = wrk->dst_width * wrk->num_channels;
   int channel;

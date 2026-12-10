@@ -509,8 +509,7 @@ bool ParagraphCache::useCachedLayout(const ParagraphImpl& paragraph, const Parag
 
 void ParagraphCache::SetStoredLayout(ParagraphImpl& paragraph) {
     SkAutoMutexExclusive lock(fParagraphMutex);
-    if (paragraph.hasTabCharacter() ||
-        paragraph.getParagraphStyle().getCompressHeadPunctuation() ||
+    if (paragraph.getParagraphStyle().getCompressHeadPunctuation() ||
         paragraph.getParagraphStyle().getVerticalAlignment() != TextVerticalAlign::BASELINE) {
         return;
     }
@@ -572,8 +571,7 @@ void ParagraphCache::SetStoredLayoutImpl(ParagraphImpl& paragraph, ParagraphCach
 bool ParagraphCache::GetStoredLayout(ParagraphImpl& paragraph) {
     TEXT_TRACE_FUNC();
     SkAutoMutexExclusive lock(fParagraphMutex);
-    if (paragraph.hasTabCharacter() ||
-        paragraph.getParagraphStyle().getCompressHeadPunctuation() ||
+    if (paragraph.getParagraphStyle().getCompressHeadPunctuation() ||
         paragraph.getParagraphStyle().getVerticalAlignment() != TextVerticalAlign::BASELINE) {
         return false;
     }
@@ -624,9 +622,6 @@ bool ParagraphCache::GetStoredLayout(ParagraphImpl& paragraph) {
 bool ParagraphCache::findParagraph(ParagraphImpl* paragraph) {
 #ifdef ENABLE_TEXT_ENHANCE
     TEXT_TRACE_FUNC();
-    if (paragraph->hasTabCharacter()) {
-        return false;
-    }
 #endif
     if (!fCacheIsOn) {
         return false;
@@ -664,9 +659,6 @@ bool ParagraphCache::updateParagraph(ParagraphImpl* paragraph) {
     }
 
 #ifdef ENABLE_TEXT_ENHANCE
-    if (paragraph->hasTabCharacter()) {
-        return false;
-    }
     if (!canBeCached(paragraph)) {
         return false;
     }
