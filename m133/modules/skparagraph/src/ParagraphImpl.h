@@ -88,16 +88,6 @@ public:
     // Extracts the shared_ptr for zero-copy return in GetTextLines().
     std::shared_ptr<TextLine> sharedAt(int i) const { return data_[static_cast<size_t>(i)]; }
 
-    template <typename OnFatal>
-    TextLine& at(int i, OnFatal&& onFatal) {
-        return *data_[sk_collection_check_bounds(i, this->size(), onFatal)];
-    }
-
-    template <typename OnFatal>
-    const TextLine& at(int i, OnFatal&& onFatal) const {
-        return *data_[sk_collection_check_bounds(i, this->size(), onFatal)];
-    }
-
     class iterator {
     public:
         using iterator_category = std::forward_iterator_tag;
