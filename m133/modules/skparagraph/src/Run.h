@@ -298,12 +298,12 @@ public:
         if (start >= end || fJustificationShifts.empty()) {
             return 0.0;
         }
-        return fJustificationShifts.at(end - 1, [this](size_t i, size_t size) {
-                   crashdump::ReportFatalBounds("Run::getJustificationShiftsWidth", i, size, *fOwner);
-               }).fX -
-               fJustificationShifts.at(start, [this](size_t i, size_t size) {
-                   crashdump::ReportFatalBounds("Run::getJustificationShiftsWidth", i, size, *fOwner);
-               }).fY;
+        // Shared fatal-bounds hook: TArray::at dumps the paragraph state through
+        // it and then traps; the hook cannot cancel the crash.
+        auto onFatal = [this](size_t index, size_t size) {
+            crashdump::ReportFatalBounds("Run::getJustificationShiftsWidth", index, size, *fOwner);
+        };
+        return fJustificationShifts.at(end - 1, onFatal).fX - fJustificationShifts.at(start, onFatal).fY;
     }
     void extendClusterWidth(Cluster* cluster, SkScalar space);
     template<typename Visitor>

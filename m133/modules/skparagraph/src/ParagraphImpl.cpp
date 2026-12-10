@@ -1561,16 +1561,17 @@ Cluster::Cluster(ParagraphImpl* owner,
 SkScalar Run::calculateWidth(size_t start, size_t end, bool clip) const {
     SkASSERT(start <= end);
     // clip |= end == size();  // Clip at the end of the run?
+#ifdef ENABLE_TEXT_ENHANCE
+    auto onFatal = [this](size_t index, size_t size) {
+        crashdump::ReportFatalBounds("Run::calculateWidth", index, size, *fOwner);
+    };
+#endif
     auto correction = 0.0f;
     if (end > start && !fJustificationShifts.empty()) {
         // This is not a typo: we are using Point as a pair of SkScalars
 #ifdef ENABLE_TEXT_ENHANCE
-        correction = fJustificationShifts.at(end - 1, [this](size_t index, size_t size) {
-                         crashdump::ReportFatalBounds("Run::calculateWidth", index, size, *fOwner);
-                     }).fX -
-                     fJustificationShifts.at(start, [this](size_t index, size_t size) {
-                         crashdump::ReportFatalBounds("Run::calculateWidth", index, size, *fOwner);
-                     }).fY;
+        correction = fJustificationShifts.at(end - 1, onFatal).fX -
+                     fJustificationShifts.at(start, onFatal).fY;
 #else
         correction = fJustificationShifts[end - 1].fX -
                      fJustificationShifts[start].fY;
@@ -1579,11 +1580,7 @@ SkScalar Run::calculateWidth(size_t start, size_t end, bool clip) const {
 #ifdef ENABLE_TEXT_ENHANCE
     if (end > start && !fAutoSpacings.empty()) {
         // This is not a tyopo: we are using Point as a pair of SkScalars
-        correction += fAutoSpacings.at(end - 1, [this](size_t index, size_t size) {
-                          crashdump::ReportFatalBounds("Run::calculateWidth", index, size, *fOwner);
-                      }).fX - fAutoSpacings.at(start, [this](size_t index, size_t size) {
-                          crashdump::ReportFatalBounds("Run::calculateWidth", index, size, *fOwner);
-                      }).fY;
+        correction += fAutoSpacings.at(end - 1, onFatal).fX - fAutoSpacings.at(start, onFatal).fY;
     }
 #endif
     return posX(end) - posX(start) + correction;
@@ -2021,6 +2018,9 @@ SkScalar ParagraphImpl::detectTailIndents(size_t index)
 
 void ParagraphImpl::positionShapedTextIntoLine(SkScalar maxWidth) {
     resetAutoSpacing();
+    auto onFatal = [this](size_t index, size_t size) {
+        crashdump::ReportFatalBounds("ParagraphImpl::positionShapedTextIntoLine", index, size, *this);
+    };
     // This is a short version of a line breaking when we know that:
     // 1. We have only one line of text
     // 2. It's shaped into a single run
@@ -2030,9 +2030,7 @@ void ParagraphImpl::positionShapedTextIntoLine(SkScalar maxWidth) {
     // (To think about that, the last condition is not quite right;
     // we should calculate minIntrinsicWidth by soft line breaks.
     // However, it's how it's done in Flutter now)
-    auto& run = this->fRuns.at(0, [this](size_t index, size_t size) {
-        crashdump::ReportFatalBounds("ParagraphImpl::positionShapedTextIntoLine", index, size, *this);
-    });
+    auto& run = this->fRuns.at(0, onFatal);
     auto advance = run.advance();
     auto textRange = TextRange(0, this->text().size());
     auto textExcludingSpaces = TextRange(0, fTrailingSpaces);
@@ -2053,9 +2051,7 @@ void ParagraphImpl::positionShapedTextIntoLine(SkScalar maxWidth) {
     ClusterIndex trailingSpaces = fClusters.size();
     do {
         --trailingSpaces;
-        auto& cluster = fClusters.at(trailingSpaces, [this](size_t index, size_t size) {
-            crashdump::ReportFatalBounds("ParagraphImpl::positionShapedTextIntoLine", index, size, *this);
-        });
+        auto& cluster = fClusters.at(trailingSpaces, onFatal);
         if (!cluster.isWhitespaceBreak()) {
             ++trailingSpaces;
             break;
@@ -3351,16 +3347,17 @@ bool ParagraphImpl::getGlyphInfoAtUTF16Offset(size_t codeUnitIndex, GlyphInfo* g
     // TODO: currently placeholders with height=0 and width=0 are ignored so boxes
     // can be empty. These placeholders should still be reported for their
     // offset information.
+#ifdef ENABLE_TEXT_ENHANCE
+    auto onFatal = [this](size_t index, size_t size) {
+        crashdump::ReportFatalBounds("ParagraphImpl::getGlyphInfoAtUTF16Offset", index, size, *this);
+    };
+#endif
     if (glyphInfo && !boxes.empty()) {
         *glyphInfo = {
             boxes[0].rect,
 #ifdef ENABLE_TEXT_ENHANCE
-            { fUTF16IndexForUTF8Index.at(startIndex, [this](size_t index, size_t size) {
-                  crashdump::ReportFatalBounds("ParagraphImpl::getGlyphInfoAtUTF16Offset", index, size, *this);
-              }),
-              fUTF16IndexForUTF8Index.at(endIndex, [this](size_t index, size_t size) {
-                  crashdump::ReportFatalBounds("ParagraphImpl::getGlyphInfoAtUTF16Offset", index, size, *this);
-              }) },
+            { fUTF16IndexForUTF8Index.at(startIndex, onFatal),
+              fUTF16IndexForUTF8Index.at(endIndex, onFatal) },
 #else
             { fUTF16IndexForUTF8Index[startIndex], fUTF16IndexForUTF8Index[endIndex] },
 #endif
