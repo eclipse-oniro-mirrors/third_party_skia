@@ -101,8 +101,12 @@ void EmitLine(const char* fmt, ...) {
     char line[kLineSize];
     va_list args;
     va_start(args, fmt);
-    (void)vsnprintf_s(line, sizeof(line), sizeof(line) - 1, fmt, args);
+    const int n = vsnprintf_s(line, sizeof(line), sizeof(line) - 1, fmt, args);
     va_end(args);
+    if (n < 0 && line[0] == '\0') {
+        Emit("[TextCrash] <format failed>");
+        return;
+    }
     Emit(line);
 }
 
