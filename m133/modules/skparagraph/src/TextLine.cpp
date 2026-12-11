@@ -517,6 +517,7 @@ bool TextLine::isSimpleTextBlobCase() const {
         fRunsInVisualOrder.size() == 1 &&
         fEllipsis == nullptr &&
         fHyphenRun == nullptr &&
+        fRunsInVisualOrder[0] < fOwner->runs().size() &&
         fOwner->run(fRunsInVisualOrder[0]).placeholderStyle() == nullptr;
 }
 

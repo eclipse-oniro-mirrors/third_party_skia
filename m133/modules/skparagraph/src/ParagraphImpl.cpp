@@ -833,6 +833,56 @@ std::optional<SplitPoint> ParagraphImpl::generateSplitPoint(const ClusterRange& 
     return splitPoint;
 }
 
+static void appendResidualSegment(const Run& run, size_t head, size_t tail,
+    skia_private::TArray<SplitPoint, false>& segments) {
+    if (head >= tail) {
+        return;
+    }
+    SplitPoint segment;
+    segment.runIndex = run.index();
+    segment.headTextIndex = head;
+    segment.tailTextIndex = tail;
+    segments.push_back(segment);
+}
+
+// Expand the split points of one run into segments that cover the whole run.
+// Any text range not covered by a split point becomes a residual (unsplit)
+// segment; otherwise its clusters would be left behind with a stale run index.
+static bool buildFullCoverageSegments(const Run& run,
+    skia_private::TArray<SplitPoint, false>& splitPoints,
+    skia_private::TArray<SplitPoint, false>& segments) {
+    const size_t runStart = run.textRange().start;
+    const size_t runEnd = run.textRange().end;
+    if (runStart >= runEnd) {
+        return false;
+    }
+    std::sort(splitPoints.begin(), splitPoints.end(), [](const SplitPoint& a, const SplitPoint& b) {
+        return a.headTextIndex < b.headTextIndex;
+    });
+    size_t cursor = runStart;
+    for (const SplitPoint& splitPoint : splitPoints) {
+        size_t head = std::max(splitPoint.headTextIndex, runStart);
+        size_t tail = std::min(splitPoint.tailTextIndex, runEnd);
+        if (head >= tail) {
+            continue;
+        }
+        if (head > cursor) {
+            appendResidualSegment(run, cursor, head, segments);
+        }
+        if (tail > cursor) {
+            SplitPoint segment = splitPoint;
+            segment.headTextIndex = std::max(head, cursor);
+            segment.tailTextIndex = tail;
+            segments.push_back(segment);
+            cursor = tail;
+        }
+    }
+    if (cursor < runEnd) {
+        appendResidualSegment(run, cursor, runEnd, segments);
+    }
+    return !segments.empty();
+}
+
 void ParagraphImpl::generateRunsBySplitPoints(std::deque<SplitPoint>& splitPoints,
     skia_private::TArray<Run, false>& runs) {
     size_t newRunGlobalIndex = 0;
@@ -846,19 +896,25 @@ void ParagraphImpl::generateRunsBySplitPoints(std::deque<SplitPoint>& splitPoint
             continue;
         }
 
+        skia_private::TArray<SplitPoint, false> runSplitPoints;
+        while (!splitPoints.empty() && splitPoints.front().runIndex == runIndex) {
+            runSplitPoints.push_back(splitPoints.front());
+            splitPoints.pop_front();
+        }
+
         // Generate all split runs of this run before committing any of them, so a
         // failed split point never leaves the run partially split (clusters already
-        // re-based to split runs that would be discarded).
+        // re-based to split runs that would be discarded). Split points are padded
+        // with residual segments so every cluster of the run keeps a valid run.
+        skia_private::TArray<SplitPoint, false> segments;
         skia_private::TArray<Run, false> pendingSplits;
-        bool splitFailed = false;
-        while (!splitPoints.empty() && splitPoints.front().runIndex == runIndex) {
-            SplitPoint& splitPoint = splitPoints.front();
+        bool splitFailed = !buildFullCoverageSegments(run, runSplitPoints, segments);
+        for (const SplitPoint& segment : segments) {
             pendingSplits.push_back(Run{run, newRunGlobalIndex + pendingSplits.size()});
-            if (!run.generateSplitRun(pendingSplits.back(), splitPoint)) {
+            if (!run.generateSplitRun(pendingSplits.back(), segment)) {
                 splitFailed = true;
                 break;
             }
-            splitPoints.pop_front();
         }
 
         if (!splitFailed && !pendingSplits.empty()) {
@@ -869,15 +925,12 @@ void ParagraphImpl::generateRunsBySplitPoints(std::deque<SplitPoint>& splitPoint
             newRunGlobalIndex += pendingSplits.size();
         } else {
             // Fallback: generateSplitRun only copies data out of the original run,
-            // so the whole run is still intact. Keep it unsplit and drop all its
-            // split points to avoid losing glyphs and corrupting cluster info.
+            // so the whole run is still intact. Keep it unsplit to avoid losing
+            // glyphs and corrupting cluster info.
             LOGE("Failed to generate split run, keep the whole run instead");
             run.fIndex = newRunGlobalIndex++;
             updateSplitRunClusterInfo(run, false);
             runs.push_back(run);
-            while (!splitPoints.empty() && splitPoints.front().runIndex == runIndex) {
-                splitPoints.pop_front();
-            }
         }
     }
 }
