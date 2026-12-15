@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <unordered_set>
+#include <vector>
 
 using namespace skia_private;
 #ifdef ENABLE_TEXT_ENHANCE
@@ -1449,6 +1450,115 @@ void OneLineShaper::resolveFastPathTypeface(const FastPathSegment& segment,
     }
 }
 
+namespace {
+// Per-glyph result of resolving a segment with the primary fast path typeface.
+// Kept separate from computeFastPathGlyphs because the fallback path needs the
+// partial result (which glyphs are notdef) instead of an early failure.
+struct FastPathGlyphCoverage {
+    STArray<64, SkGlyphID, true> glyphs;
+    std::vector<SkUnichar> unicodes;
+    std::vector<size_t> byteOffsets;  // per glyph start + one past the last glyph
+};
+
+bool collectFastPathGlyphCoverage(const RSFont& font, const char* textStart, size_t textLen,
+                                  FastPathGlyphCoverage& coverage) {
+    size_t glyphCount = font.CountText(textStart, textLen, RSDrawing::TextEncoding::UTF8);
+    if (glyphCount <= 0) {
+        return false;
+    }
+    coverage.glyphs.push_back_n(glyphCount);
+    font.TextToGlyphs(textStart, textLen, RSDrawing::TextEncoding::UTF8,
+                      coverage.glyphs.begin(), glyphCount);
+
+    coverage.unicodes.reserve(glyphCount);
+    coverage.byteOffsets.reserve(glyphCount + 1);
+    const char* ptr = textStart;
+    const char* end = textStart + textLen;
+    for (size_t i = 0; i < glyphCount; ++i) {
+        if (ptr >= end) {
+            return false;
+        }
+        coverage.byteOffsets.push_back(static_cast<size_t>(ptr - textStart));
+        coverage.unicodes.push_back(nextUtf8Unit(&ptr, end));
+    }
+    coverage.byteOffsets.push_back(static_cast<size_t>(ptr - textStart));
+    // The fallback split assumes one glyph per codepoint (true for the CJK /
+    // fullwidth / emoji whitelist). Anything else goes back to harfbuzz.
+    return ptr == end;
+}
+}  // namespace
+
+std::shared_ptr<RSTypeface> OneLineShaper::resolveFastPathFallbackTypeface(
+        const TextStyle& style, SkUnichar unicode) {
+    std::shared_ptr<RSTypeface> typeface = nullptr;
+    this->matchResolvedFontsFindTypeface(style, typeface, unicode);
+    if (typeface != nullptr && style.getFontArguments()) {
+        typeface = fParagraph->fFontCollection->CloneTypeface(typeface, style.getFontArguments());
+    }
+    return typeface;
+}
+
+bool OneLineShaper::emitFastPathSubRuns(const TextStyle& style, uint8_t bidiLevel,
+                                        const std::vector<FastPathSubRun>& subRuns,
+                                        SkScalar& advanceX) {
+    for (const auto& subRun : subRuns) {
+        ScaleParam scaleParam = findCompressionConfigWithFont(subRun.typeface);
+        RSFont font = this->createFastPathFont(subRun.typeface, style, scaleParam);
+        FastPathRunParams params = {
+            style.getHeightOverride() ? style.getHeight() : 0,
+            style.getHalfLeading(),
+            style.getBaselineShift() + style.getBadgeBaseLineShift(),
+            0,
+        };
+        Run* run = createRunFromFont(font, fParagraph->fText, subRun.textRange, bidiLevel, params);
+        if (run == nullptr) {
+            return false;
+        }
+        fParagraph->fFontSwitches.emplace_back(subRun.textRange.start, run->fFont);
+        run->fIndex = fParagraph->fRuns.size() - 1;
+        advanceX += run->fAdvance.fX;
+        fAdvance.fX = advanceX;
+        fAdvance.fY = std::max(fAdvance.fY, run->fAdvance.fY);
+    }
+    return true;
+}
+
+// Mirrors harfbuzz's per-run font resolution: keep the primary typeface for the
+// glyphs it can render, and switch to a per-codepoint fallback only for the
+// notdef glyphs. Adjacent glyphs resolved by the same typeface share one run.
+bool OneLineShaper::shapeFastPathWithFallback(const FastPathSegment& segment, const TextStyle& style,
+                                              uint8_t bidiLevel,
+                                              const std::shared_ptr<RSTypeface>& primaryTypeface,
+                                              const RSFont& primaryFont, SkScalar& advanceX) {
+    const char* textStart = fParagraph->fText.c_str() + segment.fRange.start;
+    FastPathGlyphCoverage coverage;
+    if (!collectFastPathGlyphCoverage(primaryFont, textStart, segment.fRange.width(), coverage)) {
+        return false;
+    }
+
+    std::vector<FastPathSubRun> subRuns;
+    for (size_t i = 0; i < coverage.glyphs.size(); ++i) {
+        std::shared_ptr<RSTypeface> subTypeface = primaryTypeface;
+        const SkUnichar unicode = coverage.unicodes[i];
+        const bool isMissing = coverage.glyphs[i] == 0 && unicode != 0x0A && unicode != 0x0D;
+        if (isMissing) {
+            subTypeface = this->resolveFastPathFallbackTypeface(style, unicode);
+            if (subTypeface == nullptr) {
+                return false;
+            }
+        }
+        const TextRange range(segment.fRange.start + coverage.byteOffsets[i],
+                              segment.fRange.start + coverage.byteOffsets[i + 1]);
+        if (subRuns.empty() ||
+            subRuns.back().typeface->GetUniqueID() != subTypeface->GetUniqueID()) {
+            subRuns.push_back(FastPathSubRun{range, std::move(subTypeface)});
+        } else {
+            subRuns.back().textRange.end = range.end;
+        }
+    }
+    return this->emitFastPathSubRuns(style, bidiLevel, subRuns, advanceX);
+}
+
 bool OneLineShaper::shapeFastPath(const FastPathSegment& segment,
                                   uint8_t bidiLevel,
                                   SkScalar& advanceX) {
@@ -1457,8 +1567,6 @@ bool OneLineShaper::shapeFastPath(const FastPathSegment& segment,
 
     std::shared_ptr<RSTypeface> typeface = nullptr;
     ScaleParam scaleParam = DEFAULT_SCALE_PARAM;
-    // Todo: 由于目前主题字场景下, 同时存在下发主题字 family 和不下发(TextStyle 中的 fontFamilies)均能触发主题字应用
-    // 无法为不下发主题字 family 时特意指定 family, 故暂时写成如下形式, 只为测试 sc emoji 混排时性能
     this->resolveFastPathTypeface(segment, style, typeface, scaleParam);
 
     if (typeface == nullptr) {
@@ -1471,13 +1579,16 @@ bool OneLineShaper::shapeFastPath(const FastPathSegment& segment,
         style.getHeightOverride() ? style.getHeight() : 0,
         style.getHalfLeading(),
         style.getBaselineShift() + style.getBadgeBaseLineShift(),
-        advanceX,
+        0,
     };
+    SkUnichar missingUnicode = 0;
     Run* run = createRunFromFont(font, fParagraph->fText, segment.fRange,
-                                 bidiLevel, params);
-
+                                 bidiLevel, params, &missingUnicode);
     if (run == nullptr) {
-        return false;
+        if (missingUnicode == 0 || !fParagraph->fFontCollection->fontFallbackEnabled()) {
+            return false;
+        }
+        return this->shapeFastPathWithFallback(segment, style, bidiLevel, typeface, font, advanceX);
     }
 
     fParagraph->fFontSwitches.emplace_back(segment.fRange.start, run->fFont);
@@ -1519,7 +1630,11 @@ RSFont OneLineShaper::createFastPathFont(std::shared_ptr<RSTypeface> typeface,
 static bool computeFastPathGlyphs(const RSFont& font, const char* textStart, size_t textLen,
                                   skia_private::STArray<64, SkGlyphID, true>* glyphs,
                                   skia_private::STArray<64, SkScalar, true>* widths,
-                                  SkVector* advance) {
+                                  SkVector* advance,
+                                  SkUnichar* missingUnicode = nullptr) {
+    if (missingUnicode != nullptr) {
+        *missingUnicode = 0;
+    }
     size_t glyphCount = font.CountText(textStart, textLen, RSDrawing::TextEncoding::UTF8);
     if (glyphCount <= 0) {
         return false;
@@ -1542,6 +1657,9 @@ static bool computeFastPathGlyphs(const RSFont& font, const char* textStart, siz
             continue;
         }
         if ((*glyphs)[i] == 0) {
+            if (missingUnicode != nullptr) {
+                *missingUnicode = unicode;
+            }
             return false;
         }
     }
@@ -1561,7 +1679,8 @@ Run* OneLineShaper::createRunFromFont(const RSFont& font,
                                       const SkString& fullText,
                                       TextRange textRange,
                                       uint8_t bidiLevel,
-                                      const FastPathRunParams& params) {
+                                      const FastPathRunParams& params,
+                                      SkUnichar* missingUnicode) {
     const char* textStart = fullText.c_str() + textRange.start;
     size_t textLen = textRange.width();
     SkASSERT(textRange.end <= fullText.size());
@@ -1570,7 +1689,8 @@ Run* OneLineShaper::createRunFromFont(const RSFont& font,
     skia_private::STArray<64, SkGlyphID, true> glyphs;
     skia_private::STArray<64, SkScalar, true> widths;
     SkVector advance;
-    if (!computeFastPathGlyphs(font, textStart, textLen, &glyphs, &widths, &advance)) {
+    if (!computeFastPathGlyphs(font, textStart, textLen, &glyphs, &widths, &advance,
+                               missingUnicode)) {
         return nullptr;
     }
     size_t glyphCount = glyphs.size();
@@ -1606,8 +1726,6 @@ void OneLineShaper::fillRunGeometry(Run* run, const FastPathGlyphRun& glyphRun,
         SkASSERT(false);  // destBytes >= srcBytes by construction; failure indicates a logic bug
     }
 
-    // Absolute positions: fPositions[i] = offsetX + sum(widths[0..i-1]), matching
-    // HarfBuzz's `advance + point` semantics (SkShaper_harfbuzz.cpp:662).
     SkScalar relX = 0;
     run->fPositions[0].fX = offsetX;
     run->fPositions[0].fY = 0;

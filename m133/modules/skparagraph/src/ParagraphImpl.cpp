@@ -1849,12 +1849,46 @@ void ParagraphImpl::markClusterBorder(Cluster& cluster, Run& run, BorderMarkStat
     state.prevRect = rect;
 }
 
+// Merges adjacent fast path segments that resolve to the same physical
+// typeface. HarfBuzz splits runs only when the resolved typeface changes, so
+// this keeps the run boundaries - and therefore the run-local float position
+// accumulation - identical to the standard path. The merged segment keeps the
+// class of the first one; since both share a typeface unique ID they shape
+// identically.
+static void mergeFastPathSegmentsByTypeface(OneLineShaper& oneLineShaper,
+                                            std::vector<FastPathSegment>& segments) {
+    if (segments.empty()) {
+        return;
+    }
+    std::vector<FastPathSegment> merged;
+    merged.reserve(segments.size());
+    std::shared_ptr<RSTypeface> prevTypeface = nullptr;
+    for (const FastPathSegment& segment : segments) {
+        std::shared_ptr<RSTypeface> typeface = nullptr;
+        ScaleParam scaleParam = DEFAULT_SCALE_PARAM;
+        oneLineShaper.resolveFastPathTypeface(segment, segment.fBlock->fStyle, typeface, scaleParam);
+        const bool canMerge = !merged.empty() && typeface != nullptr && prevTypeface != nullptr &&
+            typeface->GetUniqueID() == prevTypeface->GetUniqueID() &&
+            merged.back().fRange.end == segment.fRange.start &&
+            (merged.back().fBlock == segment.fBlock ||
+             merged.back().fBlock->fStyle.matchOneAttribute(StyleType::kFont, segment.fBlock->fStyle));
+        if (canMerge) {
+            merged.back().fRange.end = segment.fRange.end;
+        } else {
+            merged.push_back(segment);
+        }
+        prevTypeface = std::move(typeface);
+    }
+    segments.swap(merged);
+}
+
 // Attempts the shaping fast path: whitelisted characters only, exactly one
 // placeholder, at most one LTR bidi region. On success the runs and the
 // cluster table are complete and the caller must not shape again. On failure
 // (or ineligibility) any partially shaped runs are rolled back and the shaper
 // is reset so the caller can fall back to harfbuzz.
 bool ParagraphImpl::tryShapeFastPath(OneLineShaper& oneLineShaper) {
+    TEXT_TRACE_FUNC();
     // The fast path resolves every segment with a hard-coded system family and
     // has no candidate iteration, so it would skip the theme font families
     // that the default-family resolution matches first on the harfbuzz path.
@@ -1864,7 +1898,7 @@ bool ParagraphImpl::tryShapeFastPath(OneLineShaper& oneLineShaper) {
         return false;
     }
     if (this->paragraphStyle().getOrphanCharOptimization() || this->paragraphStyle().getFirstLineIndent() >= 0
-        || !this->paragraphStyle().getTailIndents().empty() || !this->paragraphStyle().getHeadIndents().empty()) {
+        || this->hasLegalTailIndents() || this->hasLegalHeadIndents()) {
         return false;
     }
     if (fPlaceholders.size() != 1 || fBidiRegions.size() > 1) {
@@ -1882,6 +1916,7 @@ bool ParagraphImpl::tryShapeFastPath(OneLineShaper& oneLineShaper) {
     if (blocks.empty() || !this->collectFastPathSegments(blocks, segments)) {
         return false;
     }
+    mergeFastPathSegmentsByTypeface(oneLineShaper, segments);
 
     const int runsBeforeFastPath = fRuns.size();
     const int fontSwitchesBeforeFastPath = fFontSwitches.size();
@@ -1961,6 +1996,17 @@ bool ParagraphImpl::isParagraphFirstLine(size_t lineIndex) const
     return std::binary_search(fParagraphStartLines.begin(),
                               fParagraphStartLines.end(),
                               lineIndex);
+}
+
+bool ParagraphImpl::hasLegalTailIndents()
+{
+    for (float indent: fTailIndents) {
+        if (SkScalarNearlyZero(indent)) {
+            continue;
+        }
+        return true;
+    }
+    return false;
 }
 
 bool ParagraphImpl::hasLegalHeadIndents()
@@ -4384,7 +4430,7 @@ static bool requestsCustomFont(const std::vector<SkString>& fontFamilies,
         return false;
     }
     for (const auto& family : fontFamilies) {
-        if (!family.equals("HarmonyOS Sans SC") && !family.equals("Sans-serif")) {
+        if (!family.isEmpty() && !family.equals("HarmonyOS Sans SC") && !family.equals(DEFAULT_FONT_FAMILY)) {
             return true;
         }
     }
@@ -4436,22 +4482,10 @@ static bool isBlockStyleEligible(const TextStyle& style, const SkString& paragra
 struct FastPathScanState {
     size_t fSegmentStart = 0;
     FastPathCharClass fSegmentClass = FastPathCharClass::kUnsupported;
-    bool fHasPendingLineBreak = false;
-    size_t fPendingLineBreakStart = 0;
 };
 
-// Remembers where a leading line-break run starts so that it can join the
-// following run (harfbuzz keeps control characters in the current font run).
-static void recordFastPathLineBreak(size_t lineBreakOffset, FastPathScanState& state) {
-    if (state.fSegmentClass == FastPathCharClass::kUnsupported && !state.fHasPendingLineBreak) {
-        state.fHasPendingLineBreak = true;
-        state.fPendingLineBreakStart = lineBreakOffset;
-    }
-}
-
-// Opens the current segment on its first classified character (folding in the
-// pending leading line-break run, if any) or closes the previous segment when
-// the character class changes.
+// Opens the current segment on its first classified character or closes the
+// previous segment when the character class changes.
 static void advanceFastPathSegment(const Block& block, size_t charTextOffset,
                                    FastPathCharClass charClass,
                                    std::vector<FastPathSegment>& segments,
@@ -4459,10 +4493,7 @@ static void advanceFastPathSegment(const Block& block, size_t charTextOffset,
     const size_t charTextStart = block.fRange.start + charTextOffset;
     if (state.fSegmentClass == FastPathCharClass::kUnsupported) {
         state.fSegmentClass = charClass;
-        state.fSegmentStart = state.fHasPendingLineBreak
-            ? block.fRange.start + state.fPendingLineBreakStart
-            : charTextStart;
-        state.fHasPendingLineBreak = false;
+        state.fSegmentStart = charTextStart;
     } else if (charClass != state.fSegmentClass) {
         segments.emplace_back(FastPathSegment{
             TextRange(state.fSegmentStart, charTextStart), state.fSegmentClass, &block});
@@ -4471,16 +4502,34 @@ static void advanceFastPathSegment(const Block& block, size_t charTextOffset,
     }
 }
 
+// Handles a hard line break. HarfBuzz resolves the control character with the
+// default/custom family and splits runs only when the resolved typeface changes,
+// so the break is emitted as its own segment here and merged later (in
+// mergeFastPathSegmentsByTypeface) with whichever neighbour resolves to the
+// same typeface. Consecutive breaks stay together in one segment.
+static void emitFastPathLineBreakSegment(const Block& block, size_t charStart, size_t charEnd,
+                                         std::vector<FastPathSegment>& segments,
+                                         FastPathScanState& state) {
+    const size_t textStart = block.fRange.start + charStart;
+    const size_t textEnd = block.fRange.start + charEnd;
+    if (state.fSegmentClass != FastPathCharClass::kUnsupported) {
+        segments.emplace_back(FastPathSegment{
+            TextRange(state.fSegmentStart, textStart), state.fSegmentClass, &block});
+        state.fSegmentClass = FastPathCharClass::kUnsupported;
+    }
+    if (!segments.empty() && segments.back().fClass == FastPathCharClass::kLineBreak &&
+        segments.back().fRange.end == textStart && segments.back().fBlock == &block) {
+        segments.back().fRange.end = textEnd;
+        return;
+    }
+    segments.emplace_back(FastPathSegment{
+        TextRange(textStart, textEnd), FastPathCharClass::kLineBreak, &block});
+}
+
 // Emits the segment accumulated for the scanned block, merging it with the
 // previous segment when both would be shaped by the same run.
 static void finishFastPathBlockSegments(const Block& block, FastPathScanState& state,
                                         std::vector<FastPathSegment>& segments) {
-    if (state.fSegmentClass == FastPathCharClass::kUnsupported && state.fHasPendingLineBreak) {
-        // The block consists only of line breaks: shape them with the block's
-        // own font, as harfbuzz would.
-        state.fSegmentClass = FastPathCharClass::kCustom;
-        state.fSegmentStart = block.fRange.start + state.fPendingLineBreakStart;
-    }
     if (state.fSegmentClass == FastPathCharClass::kUnsupported) {
         return;
     }
@@ -4525,12 +4574,12 @@ bool ParagraphImpl::collectFastPathSegmentsInBlock(const Block& block,
         FastPathCharClass charClass = classifyFastPathChar(unicode);
         const size_t charTextOffset = static_cast<size_t>(charStart - text.begin());
 
-        // Hard line breaks are transparent to segmentation: they carry no
-        // glyph of their own and, like harfbuzz's control-codepoint handling,
-        // never start a new run. They stay in the current run, or - at the
-        // start of the text - join the next one.
+        // Hard line breaks are shaped as their own segment (default family,
+        // like harfbuzz's control-codepoint handling) and terminate the current
+        // segment, so the following text starts a fresh run.
         if (charClass == FastPathCharClass::kLineBreak) {
-            recordFastPathLineBreak(charTextOffset, state);
+            emitFastPathLineBreakSegment(block, charTextOffset,
+                static_cast<size_t>(ptr - text.begin()), segments, state);
             continue;
         }
         if (charClass == FastPathCharClass::kUnsupported) {

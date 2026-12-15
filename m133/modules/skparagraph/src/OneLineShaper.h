@@ -4,6 +4,7 @@
 
 #include <functional>  // std::function
 #include <queue>
+#include <vector>
 #include "include/core/SkSpan.h"
 #include "modules/skparagraph/include/TextStyle.h"
 #include "modules/skparagraph/src/ParagraphImpl.h"
@@ -29,6 +30,16 @@ struct FastPathGlyphRun {
     const skia_private::STArray<64, SkGlyphID, true>& glyphs;
     const skia_private::STArray<64, SkScalar, true>& widths;
 };
+
+#ifdef ENABLE_TEXT_ENHANCE
+// One contiguous text range shaped by a single typeface on the fast path.
+// Mirrors the per-run font resolution the HarfBuzz path performs, so only the
+// characters a typeface cannot render switch to a fallback font.
+struct FastPathSubRun {
+    TextRange textRange;
+    std::shared_ptr<RSTypeface> typeface;
+};
+#endif
 
 class OneLineShaper : public SkShaper::RunHandler {
 public:
@@ -58,9 +69,19 @@ public:
                            const SkString& fullText,
                            TextRange textRange,
                            uint8_t bidiLevel,
-                           const FastPathRunParams& params);
+                           const FastPathRunParams& params,
+                           SkUnichar* missingUnicode = nullptr);
     void resolveFastPathTypeface(const FastPathSegment& segment, const TextStyle& style,
                                  std::shared_ptr<RSTypeface>& typeface, ScaleParam& scaleParam);
+    std::shared_ptr<RSTypeface> findFastPathFallbackTypeface(SkUnichar unicode,
+                                                             const TextStyle& style);
+    std::shared_ptr<RSTypeface> resolveFastPathFallbackTypeface(const TextStyle& style,
+                                                                SkUnichar unicode);
+    bool shapeFastPathWithFallback(const FastPathSegment& segment, const TextStyle& style,
+                                   uint8_t bidiLevel, const std::shared_ptr<RSTypeface>& primaryTypeface,
+                                   const RSFont& primaryFont, SkScalar& advanceX);
+    bool emitFastPathSubRuns(const TextStyle& style, uint8_t bidiLevel,
+                             const std::vector<FastPathSubRun>& subRuns, SkScalar& advanceX);
     void fillRunGeometry(Run* run, const FastPathGlyphRun& glyphs,
                          const char* textStart, size_t textLen, SkScalar offsetX);
     void calculateClusterIndexes(Run* run, const char* textStart, size_t textLen);
