@@ -1937,6 +1937,10 @@ bool ParagraphImpl::tryShapeFastPath(OneLineShaper& oneLineShaper) {
         return true;
     }
 
+    if (fastPathSuccess) {
+        TEXT_LOGD("fast path completed with %{public}zu unresolved glyphs, rolling back",
+                  oneLineShaper.unresolvedGlyphs());
+    }
     // Roll back the partially shaped fast path runs before falling back to harfbuzz
     fRuns.pop_back_n(fRuns.size() - runsBeforeFastPath);
     fFontSwitches.pop_back_n(fFontSwitches.size() - fontSwitchesBeforeFastPath);

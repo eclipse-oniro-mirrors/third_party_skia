@@ -1464,6 +1464,8 @@ bool collectFastPathGlyphCoverage(const RSFont& font, const char* textStart, siz
                                   FastPathGlyphCoverage& coverage) {
     size_t glyphCount = font.CountText(textStart, textLen, RSDrawing::TextEncoding::UTF8);
     if (glyphCount <= 0) {
+        TEXT_LOGW_LIMIT3_MIN("fast path coverage failed: CountText returned %{public}zu glyphs "
+                             "for textLen=%{public}zu", glyphCount, textLen);
         return false;
     }
     coverage.glyphs.push_back_n(glyphCount);
@@ -1476,6 +1478,8 @@ bool collectFastPathGlyphCoverage(const RSFont& font, const char* textStart, siz
     const char* end = textStart + textLen;
     for (size_t i = 0; i < glyphCount; ++i) {
         if (ptr >= end) {
+            TEXT_LOGW_LIMIT3_MIN("fast path coverage overrun: glyphCount=%{public}zu "
+                                 "textLen=%{public}zu", glyphCount, textLen);
             return false;
         }
         coverage.byteOffsets.push_back(static_cast<size_t>(ptr - textStart));
@@ -1484,7 +1488,13 @@ bool collectFastPathGlyphCoverage(const RSFont& font, const char* textStart, siz
     coverage.byteOffsets.push_back(static_cast<size_t>(ptr - textStart));
     // The fallback split assumes one glyph per codepoint (true for the CJK /
     // fullwidth / emoji whitelist). Anything else goes back to harfbuzz.
-    return ptr == end;
+    if (ptr != end) {
+        TEXT_LOGW_LIMIT3_MIN("fast path coverage mismatch: glyphCount=%{public}zu textLen=%{public}zu "
+                             "consumed=%{public}zu, one-glyph-per-codepoint assumption broken",
+                             glyphCount, textLen, static_cast<size_t>(ptr - textStart));
+        return false;
+    }
+    return true;
 }
 }  // namespace
 
@@ -1512,6 +1522,10 @@ bool OneLineShaper::emitFastPathSubRuns(const TextStyle& style, uint8_t bidiLeve
         };
         Run* run = createRunFromFont(font, fParagraph->fText, subRun.textRange, bidiLevel, params);
         if (run == nullptr) {
+            // Each sub-run font was chosen for its coverage of that range, so a
+            // failed run creation means the resolved font still cannot shape it.
+            TEXT_LOGE_LIMIT3_MIN("fast path sub-run creation failed at range [%{public}zu,%{public}zu)",
+                                 subRun.textRange.start, subRun.textRange.end);
             return false;
         }
         fParagraph->fFontSwitches.emplace_back(subRun.textRange.start, run->fFont);
@@ -1544,6 +1558,11 @@ bool OneLineShaper::shapeFastPathWithFallback(const FastPathSegment& segment, co
         if (isMissing) {
             subTypeface = this->resolveFastPathFallbackTypeface(style, unicode);
             if (subTypeface == nullptr) {
+                // No font in the collection renders this codepoint; harfbuzz
+                // would resolve it to .notdef as well. Strong tofu predictor.
+                TEXT_LOGW_LIMIT3_MIN("fast path no fallback typeface for U+%{public}04X at glyph "
+                                     "index %{public}zu range [%{public}zu,%{public}zu)",
+                                     unicode, i, segment.fRange.start, segment.fRange.end);
                 return false;
             }
         }
@@ -1637,6 +1656,8 @@ static bool computeFastPathGlyphs(const RSFont& font, const char* textStart, siz
     }
     size_t glyphCount = font.CountText(textStart, textLen, RSDrawing::TextEncoding::UTF8);
     if (glyphCount <= 0) {
+        TEXT_LOGE_LIMIT3_MIN("fast path CountText failed: glyphCount=%{public}zu textLen=%{public}zu",
+                             glyphCount, textLen);
         return false;
     }
     glyphs->push_back_n(glyphCount);
