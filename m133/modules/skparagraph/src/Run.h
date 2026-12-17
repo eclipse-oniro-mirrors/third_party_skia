@@ -17,15 +17,12 @@
 #include <math.h>
 #include <algorithm>
 #include <functional>
-
-#ifdef ENABLE_TEXT_ENHANCE
-#include "modules/skparagraph/src/ParagraphCrashDump.h"
-#endif
 #include <limits>
 #include <tuple>
 
 #ifdef ENABLE_TEXT_ENHANCE
 #include "modules/skparagraph/include/ParagraphStyle.h"
+#include "modules/skparagraph/src/ParagraphCrashDump.h"
 #endif
 
 class SkTextBlobBuilder;

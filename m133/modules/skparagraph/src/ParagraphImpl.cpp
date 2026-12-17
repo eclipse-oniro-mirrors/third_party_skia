@@ -854,6 +854,7 @@ static bool buildFullCoverageSegments(const Run& run,
     const size_t runStart = run.textRange().start;
     const size_t runEnd = run.textRange().end;
     if (runStart >= runEnd) {
+        // An empty run has no text to tile; keep it unsplit.
         return false;
     }
     std::sort(splitPoints.begin(), splitPoints.end(), [](const SplitPoint& a, const SplitPoint& b) {
@@ -864,18 +865,25 @@ static bool buildFullCoverageSegments(const Run& run,
         size_t head = std::max(splitPoint.headTextIndex, runStart);
         size_t tail = std::min(splitPoint.tailTextIndex, runEnd);
         if (head >= tail) {
+            TEXT_LOGE_LIMIT3_MIN("Drop unusable split point: run %{public}zu text [%{public}zu-%{public}zu) "
+                "point text [%{public}zu-%{public}zu)",
+                run.index(), runStart, runEnd, splitPoint.headTextIndex, splitPoint.tailTextIndex);
             continue;
         }
         if (head > cursor) {
             appendResidualSegment(run, cursor, head, segments);
         }
-        if (tail > cursor) {
-            SplitPoint segment = splitPoint;
-            segment.headTextIndex = std::max(head, cursor);
-            segment.tailTextIndex = tail;
-            segments.push_back(segment);
-            cursor = tail;
+        if (tail <= cursor) {
+            TEXT_LOGE_LIMIT3_MIN("Drop overlapped split point: run %{public}zu point text [%{public}zu-%{public}zu) "
+                "covered before %{public}zu",
+                run.index(), splitPoint.headTextIndex, splitPoint.tailTextIndex, cursor);
+            continue;
         }
+        SplitPoint segment = splitPoint;
+        segment.headTextIndex = std::max(head, cursor);
+        segment.tailTextIndex = tail;
+        segments.push_back(segment);
+        cursor = tail;
     }
     if (cursor < runEnd) {
         appendResidualSegment(run, cursor, runEnd, segments);
