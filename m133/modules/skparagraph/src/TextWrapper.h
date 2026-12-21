@@ -103,7 +103,9 @@ class TextWrapper {
             while(cluster <= fEnd.cluster()) {
                 auto endIndex = (cluster)->textRange().end;
                 Cluster* endCluster = &owner->cluster(
-                    std::min(owner->fClustersIndexFromCodeUnit[endIndex], owner->clusters().size() - 1));
+                    std::min(owner->fClustersIndexFromCodeUnit.at(endIndex, [owner](size_t index, size_t size) {
+                        crashdump::ReportFatalBounds("TextWrapper::TextStretch::split", index, size, *owner);
+                    }), owner->clusters().size() - 1));
                 if (cluster->isHardBreak() && !result.empty()) {
                     // Hard break does not stand alone: merge it into the previous sub-stretch.
                     // extend(Cluster*) ignores hard break metrics (matching Flutter behavior),

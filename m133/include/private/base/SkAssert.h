@@ -154,6 +154,27 @@ template <typename T> SK_API inline T sk_collection_check_bounds(T i, T size) {
     }
 }
 
+#ifdef ENABLE_TEXT_ENHANCE
+// OHOS: same bounds check as the overload above, but on a bad index it
+// first calls onFatal(i, size) — a chance to dump state for the fault log —
+// and then traps exactly as before. The hook cannot cancel the crash.
+template <typename T, typename OnFatal>
+SK_API inline T sk_collection_check_bounds(T i, T size, OnFatal&& onFatal) {
+    if (0 <= i && i < size) SK_LIKELY {
+        return i;
+    }
+
+    SK_UNLIKELY {
+        onFatal(static_cast<size_t>(i), static_cast<size_t>(size));
+        #if defined(SK_DEBUG)
+            sk_print_index_out_of_bounds(static_cast<size_t>(i), static_cast<size_t>(size));
+        #else
+            SkUNREACHABLE;
+        #endif
+    }
+}
+#endif  // ENABLE_TEXT_ENHANCE
+
 [[noreturn]] SK_API inline void sk_print_length_too_big(size_t i, size_t size) {
     SK_ABORT("Length (%zu) is too big for size %zu.\n", i, size);
 }

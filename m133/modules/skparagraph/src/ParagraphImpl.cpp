@@ -32,6 +32,7 @@
 #include <cstddef>
 #include <sstream>
 
+#include "modules/skparagraph/src/ParagraphCrashDump.h"
 #include "trace.h"
 #include "log.h"
 #include "include/TextGlobalConfig.h"
@@ -832,6 +833,64 @@ std::optional<SplitPoint> ParagraphImpl::generateSplitPoint(const ClusterRange& 
     return splitPoint;
 }
 
+static void appendResidualSegment(const Run& run, size_t head, size_t tail,
+    skia_private::TArray<SplitPoint, false>& segments) {
+    if (head >= tail) {
+        return;
+    }
+    SplitPoint segment;
+    segment.runIndex = run.index();
+    segment.headTextIndex = head;
+    segment.tailTextIndex = tail;
+    segments.push_back(segment);
+}
+
+// Expand the split points of one run into segments that cover the whole run.
+// Any text range not covered by a split point becomes a residual (unsplit)
+// segment; otherwise its clusters would be left behind with a stale run index.
+static bool buildFullCoverageSegments(const Run& run,
+    skia_private::TArray<SplitPoint, false>& splitPoints,
+    skia_private::TArray<SplitPoint, false>& segments) {
+    const size_t runStart = run.textRange().start;
+    const size_t runEnd = run.textRange().end;
+    if (runStart >= runEnd) {
+        // An empty run has no text to tile; keep it unsplit.
+        return false;
+    }
+    std::sort(splitPoints.begin(), splitPoints.end(), [](const SplitPoint& a, const SplitPoint& b) {
+        return a.headTextIndex < b.headTextIndex;
+    });
+    size_t cursor = runStart;
+    for (const SplitPoint& splitPoint : splitPoints) {
+        size_t head = std::max(splitPoint.headTextIndex, runStart);
+        size_t tail = std::min(splitPoint.tailTextIndex, runEnd);
+        if (head >= tail) {
+            TEXT_LOGE_LIMIT3_MIN("Drop unusable split point: run %{public}zu text [%{public}zu-%{public}zu) "
+                "point text [%{public}zu-%{public}zu)",
+                run.index(), runStart, runEnd, splitPoint.headTextIndex, splitPoint.tailTextIndex);
+            continue;
+        }
+        if (head > cursor) {
+            appendResidualSegment(run, cursor, head, segments);
+        }
+        if (tail <= cursor) {
+            TEXT_LOGE_LIMIT3_MIN("Drop overlapped split point: run %{public}zu point text [%{public}zu-%{public}zu) "
+                "covered before %{public}zu",
+                run.index(), splitPoint.headTextIndex, splitPoint.tailTextIndex, cursor);
+            continue;
+        }
+        SplitPoint segment = splitPoint;
+        segment.headTextIndex = std::max(head, cursor);
+        segment.tailTextIndex = tail;
+        segments.push_back(segment);
+        cursor = tail;
+    }
+    if (cursor < runEnd) {
+        appendResidualSegment(run, cursor, runEnd, segments);
+    }
+    return !segments.empty();
+}
+
 void ParagraphImpl::generateRunsBySplitPoints(std::deque<SplitPoint>& splitPoints,
     skia_private::TArray<Run, false>& runs) {
     size_t newRunGlobalIndex = 0;
@@ -845,19 +904,25 @@ void ParagraphImpl::generateRunsBySplitPoints(std::deque<SplitPoint>& splitPoint
             continue;
         }
 
+        skia_private::TArray<SplitPoint, false> runSplitPoints;
+        while (!splitPoints.empty() && splitPoints.front().runIndex == runIndex) {
+            runSplitPoints.push_back(splitPoints.front());
+            splitPoints.pop_front();
+        }
+
         // Generate all split runs of this run before committing any of them, so a
         // failed split point never leaves the run partially split (clusters already
-        // re-based to split runs that would be discarded).
+        // re-based to split runs that would be discarded). Split points are padded
+        // with residual segments so every cluster of the run keeps a valid run.
+        skia_private::TArray<SplitPoint, false> segments;
         skia_private::TArray<Run, false> pendingSplits;
-        bool splitFailed = false;
-        while (!splitPoints.empty() && splitPoints.front().runIndex == runIndex) {
-            SplitPoint& splitPoint = splitPoints.front();
+        bool splitFailed = !buildFullCoverageSegments(run, runSplitPoints, segments);
+        for (const SplitPoint& segment : segments) {
             pendingSplits.push_back(Run{run, newRunGlobalIndex + pendingSplits.size()});
-            if (!run.generateSplitRun(pendingSplits.back(), splitPoint)) {
+            if (!run.generateSplitRun(pendingSplits.back(), segment)) {
                 splitFailed = true;
                 break;
             }
-            splitPoints.pop_front();
         }
 
         if (!splitFailed && !pendingSplits.empty()) {
@@ -868,15 +933,12 @@ void ParagraphImpl::generateRunsBySplitPoints(std::deque<SplitPoint>& splitPoint
             newRunGlobalIndex += pendingSplits.size();
         } else {
             // Fallback: generateSplitRun only copies data out of the original run,
-            // so the whole run is still intact. Keep it unsplit and drop all its
-            // split points to avoid losing glyphs and corrupting cluster info.
+            // so the whole run is still intact. Keep it unsplit to avoid losing
+            // glyphs and corrupting cluster info.
             LOGE("Failed to generate split run, keep the whole run instead");
             run.fIndex = newRunGlobalIndex++;
             updateSplitRunClusterInfo(run, false);
             runs.push_back(run);
-            while (!splitPoints.empty() && splitPoints.front().runIndex == runIndex) {
-                splitPoints.pop_front();
-            }
         }
     }
 }
@@ -1055,7 +1117,9 @@ void ParagraphImpl::paint(ParagraphPainter* painter, RSPath* path, SkScalar hOff
     if (fState >= kFormatted) {
         fState = kDrawn;
     }
-    auto& style = fTextStyles[0].fStyle;
+    auto& style = fTextStyles.at(0, [this](size_t index, size_t size) {
+        crashdump::ReportFatalBounds("ParagraphImpl::paint", index, size, *this);
+    }).fStyle;
     float align = 0.0f;
     switch (paragraphStyle().getTextAlign()) {
         case TextAlign::kCenter:
@@ -1558,16 +1622,26 @@ Cluster::Cluster(ParagraphImpl* owner,
 SkScalar Run::calculateWidth(size_t start, size_t end, bool clip) const {
     SkASSERT(start <= end);
     // clip |= end == size();  // Clip at the end of the run?
+#ifdef ENABLE_TEXT_ENHANCE
+    auto onFatal = [this](size_t index, size_t size) {
+        crashdump::ReportFatalBounds("Run::calculateWidth", index, size, *fOwner);
+    };
+#endif
     auto correction = 0.0f;
     if (end > start && !fJustificationShifts.empty()) {
         // This is not a typo: we are using Point as a pair of SkScalars
+#ifdef ENABLE_TEXT_ENHANCE
+        correction = fJustificationShifts.at(end - 1, onFatal).fX -
+                     fJustificationShifts.at(start, onFatal).fY;
+#else
         correction = fJustificationShifts[end - 1].fX -
                      fJustificationShifts[start].fY;
+#endif
     }
 #ifdef ENABLE_TEXT_ENHANCE
     if (end > start && !fAutoSpacings.empty()) {
         // This is not a tyopo: we are using Point as a pair of SkScalars
-        correction += fAutoSpacings[end - 1].fX - fAutoSpacings[start].fY;
+        correction += fAutoSpacings.at(end - 1, onFatal).fX - fAutoSpacings.at(start, onFatal).fY;
     }
 #endif
     return posX(end) - posX(start) + correction;
@@ -2055,6 +2129,9 @@ SkScalar ParagraphImpl::detectTailIndents(size_t index)
 
 void ParagraphImpl::positionShapedTextIntoLine(SkScalar maxWidth) {
     resetAutoSpacing();
+    auto onFatal = [this](size_t index, size_t size) {
+        crashdump::ReportFatalBounds("ParagraphImpl::positionShapedTextIntoLine", index, size, *this);
+    };
     // This is a short version of a line breaking when we know that:
     // 1. We have only one line of text
     // 2. It's shaped into a single run
@@ -2064,7 +2141,7 @@ void ParagraphImpl::positionShapedTextIntoLine(SkScalar maxWidth) {
     // (To think about that, the last condition is not quite right;
     // we should calculate minIntrinsicWidth by soft line breaks.
     // However, it's how it's done in Flutter now)
-    auto& run = this->fRuns[0];
+    auto& run = this->fRuns.at(0, onFatal);
     auto advance = run.advance();
     auto textRange = TextRange(0, this->text().size());
     auto textExcludingSpaces = TextRange(0, fTrailingSpaces);
@@ -2085,7 +2162,7 @@ void ParagraphImpl::positionShapedTextIntoLine(SkScalar maxWidth) {
     ClusterIndex trailingSpaces = fClusters.size();
     do {
         --trailingSpaces;
-        auto& cluster = fClusters[trailingSpaces];
+        auto& cluster = fClusters.at(trailingSpaces, onFatal);
         if (!cluster.isWhitespaceBreak()) {
             ++trailingSpaces;
             break;
@@ -2541,7 +2618,13 @@ std::vector<TextBox> ParagraphImpl::getRectsForRange(unsigned start,
         auto utf8 = fUTF8IndexForUTF16Index[start];
         // If start points to a trailing surrogate, skip it
         if (start > 0 && fUTF8IndexForUTF16Index[start - 1] == utf8) {
+#ifdef ENABLE_TEXT_ENHANCE
+            utf8 = fUTF8IndexForUTF16Index.at(start + 1, [this](size_t index, size_t size) {
+                crashdump::ReportFatalBounds("ParagraphImpl::getRectsForRange", index, size, *this);
+            });
+#else
             utf8 = fUTF8IndexForUTF16Index[start + 1];
+#endif
         }
         text.start = this->findNextGraphemeBoundary(utf8);
     }
@@ -2608,7 +2691,6 @@ std::vector<TextBox> ParagraphImpl::getRectsForPlaceholders() {
 
 // TODO: Optimize (save cluster <-> codepoint connection)
 PositionWithAffinity ParagraphImpl::getGlyphPositionAtCoordinate(SkScalar dx, SkScalar dy) {
-
     if (fText.isEmpty()) {
         return {0, Affinity::kDownstream};
     }
@@ -2639,7 +2721,6 @@ PositionWithAffinity ParagraphImpl::getGlyphPositionAtCoordinate(SkScalar dx, Sk
 // the glyph at index offset.
 // By "glyph" they mean a character index - indicated by Minikin's code
 SkRange<size_t> ParagraphImpl::getWordBoundary(unsigned offset) {
-
     if (fWords.empty()) {
         if (!fUnicode->getWords(fText.c_str(), fText.size(), nullptr, &fWords)) {
             return {0, 0 };
@@ -2679,12 +2760,24 @@ SkSpan<const char> ParagraphImpl::text(TextRange textRange) {
 SkSpan<Cluster> ParagraphImpl::clusters(ClusterRange clusterRange) {
     SkASSERT(clusterRange.start < SkToSizeT(fClusters.size()) &&
              clusterRange.end <= SkToSizeT(fClusters.size()));
+#ifdef ENABLE_TEXT_ENHANCE
+    return SkSpan<Cluster>(&fClusters.at(clusterRange.start, [this](size_t index, size_t size) {
+        crashdump::ReportFatalBounds("ParagraphImpl::clusters", index, size, *this);
+    }), clusterRange.width());
+#else
     return SkSpan<Cluster>(&fClusters[clusterRange.start], clusterRange.width());
+#endif
 }
 
 Cluster& ParagraphImpl::cluster(ClusterIndex clusterIndex) {
     SkASSERT(clusterIndex < SkToSizeT(fClusters.size()));
+#ifdef ENABLE_TEXT_ENHANCE
+    return fClusters.at(clusterIndex, [this](size_t index, size_t size) {
+        crashdump::ReportFatalBounds("ParagraphImpl::cluster", index, size, *this);
+    });
+#else
     return fClusters[clusterIndex];
+#endif
 }
 
 Run& ParagraphImpl::runByCluster(ClusterIndex clusterIndex) {
@@ -2695,12 +2788,24 @@ Run& ParagraphImpl::runByCluster(ClusterIndex clusterIndex) {
 SkSpan<Block> ParagraphImpl::blocks(BlockRange blockRange) {
     SkASSERT(blockRange.start < SkToSizeT(fTextStyles.size()) &&
              blockRange.end <= SkToSizeT(fTextStyles.size()));
+#ifdef ENABLE_TEXT_ENHANCE
+    return SkSpan<Block>(&fTextStyles.at(blockRange.start, [this](size_t index, size_t size) {
+        crashdump::ReportFatalBounds("ParagraphImpl::blocks", index, size, *this);
+    }), blockRange.width());
+#else
     return SkSpan<Block>(&fTextStyles[blockRange.start], blockRange.width());
+#endif
 }
 
 Block& ParagraphImpl::block(BlockIndex blockIndex) {
     SkASSERT(blockIndex < SkToSizeT(fTextStyles.size()));
+#ifdef ENABLE_TEXT_ENHANCE
+    return fTextStyles.at(blockIndex, [this](size_t index, size_t size) {
+        crashdump::ReportFatalBounds("ParagraphImpl::block", index, size, *this);
+    });
+#else
     return fTextStyles[blockIndex];
+#endif
 }
 
 void ParagraphImpl::setState(InternalState state) {
@@ -2895,7 +3000,6 @@ LineBreakStrategy ParagraphImpl::getLineBreakStrategy() const {
 #endif
 
 void ParagraphImpl::updateFontSize(size_t from, size_t to, SkScalar fontSize) {
-
   SkASSERT(from == 0 && to == fText.size());
   auto defaultStyle = fParagraphStyle.getTextStyle();
   defaultStyle.setFontSize(fontSize);
@@ -3255,7 +3359,9 @@ bool ParagraphImpl::getGlyphClusterAt(TextIndex codeUnitIndex, GlyphClusterInfo*
             continue;
         }
         for (auto c = line.clustersWithSpaces().start; c < line.clustersWithSpaces().end; ++c) {
-            auto& cluster = fClusters[c];
+            auto& cluster = fClusters.at(c, [this](size_t index, size_t size) {
+                crashdump::ReportFatalBounds("ParagraphImpl::getGlyphClusterAt", index, size, *this);
+            });
             if (cluster.contains(codeUnitIndex)) {
                 std::vector<TextBox> boxes;
                 line.getRectsForRange(cluster.textRange(),
@@ -3352,10 +3458,20 @@ bool ParagraphImpl::getGlyphInfoAtUTF16Offset(size_t codeUnitIndex, GlyphInfo* g
     // TODO: currently placeholders with height=0 and width=0 are ignored so boxes
     // can be empty. These placeholders should still be reported for their
     // offset information.
+#ifdef ENABLE_TEXT_ENHANCE
+    auto onFatal = [this](size_t index, size_t size) {
+        crashdump::ReportFatalBounds("ParagraphImpl::getGlyphInfoAtUTF16Offset", index, size, *this);
+    };
+#endif
     if (glyphInfo && !boxes.empty()) {
         *glyphInfo = {
             boxes[0].rect,
+#ifdef ENABLE_TEXT_ENHANCE
+            { fUTF16IndexForUTF8Index.at(startIndex, onFatal),
+              fUTF16IndexForUTF8Index.at(endIndex, onFatal) },
+#else
             { fUTF16IndexForUTF8Index[startIndex], fUTF16IndexForUTF8Index[endIndex] },
+#endif
             boxes[0].direction,
             glyphCluster.run().isEllipsis(),
         };

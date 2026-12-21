@@ -461,6 +461,21 @@ public:
     T& at(int i) { return (*this)[i]; }
     const T& at(int i) const { return (*this)[i]; }
 
+#ifdef ENABLE_TEXT_ENHANCE
+    // OHOS: same as at(i), but on a bad index it first calls
+    // onFatal(i, size) — a chance to dump state — and then traps exactly
+    // as at(i) would.
+    template <typename OnFatal>
+    T& at(int i, OnFatal&& onFatal) {
+        return fData[sk_collection_check_bounds(i, this->size(), onFatal)];
+    }
+
+    template <typename OnFatal>
+    const T& at(int i, OnFatal&& onFatal) const {
+        return fData[sk_collection_check_bounds(i, this->size(), onFatal)];
+    }
+#endif  // ENABLE_TEXT_ENHANCE
+
     /**
      * equivalent to operator[](0)
      */

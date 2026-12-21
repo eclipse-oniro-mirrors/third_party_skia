@@ -461,7 +461,10 @@ void TextWrapper::matchHyphenResult(const std::vector<uint8_t>& result, Paragrap
     int32_t prevIx = -1;
     // cumulatively iterate width vs breaks
     for (const auto& breakPos : result) {
-        int32_t clusterIx = static_cast<int32_t>(owner->fClustersIndexFromCodeUnit[startPos + ix]);
+        int32_t clusterIx = static_cast<int32_t>(owner->fClustersIndexFromCodeUnit.at(startPos + ix,
+            [owner](size_t index, size_t size) {
+                crashdump::ReportFatalBounds("TextWrapper::matchHyphenResult", index, size, *owner);
+            }));
         if (clusterIx == prevIx) {
             ++ix;
             continue;
@@ -508,7 +511,9 @@ size_t TextWrapper::tryBreakWord(Cluster *startCluster, Cluster *endOfClusters,
     // otherwise fall back to using the end position cluster height as an estimate for
     // the reserved hyphen width (hyphen may not be shaped at this point. End pos may
     // be non-drawable, so prefer previous glyph before break)
-    auto mappedEnd = owner->fClustersIndexFromCodeUnit[endPos];
+    auto mappedEnd = owner->fClustersIndexFromCodeUnit.at(endPos, [owner](size_t index, size_t size) {
+        crashdump::ReportFatalBounds("TextWrapper::tryBreakWord", index, size, *owner);
+    });
     Cluster& endCluster = owner->cluster(mappedEnd > 0 ? mappedEnd - 1 : 0);
     SkScalar hyphenWidth = TextGlobalConfig::IsAccurateHyphenWidthEnabled() ?
         getUnicodeWidth(endCluster.font(), HYPHEN_UNI_CHAR) : endCluster.height();

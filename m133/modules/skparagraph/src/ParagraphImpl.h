@@ -27,6 +27,9 @@
 #endif
 #include "modules/skparagraph/include/TextShadow.h"
 #include "modules/skparagraph/include/TextStyle.h"
+#ifdef ENABLE_TEXT_ENHANCE
+#include "modules/skparagraph/src/ParagraphCrashDump.h"
+#endif
 #include "modules/skparagraph/src/Run.h"
 #include "modules/skparagraph/src/TextLine.h"
 #include "modules/skunicode/include/SkUnicode.h"
@@ -323,7 +326,14 @@ public:
     TextIndex findNextGlyphClusterBoundary(TextIndex utf8) const;
     TextIndex findPreviousGlyphClusterBoundary(TextIndex utf8) const;
     size_t getUTF16Index(TextIndex index) const {
+#ifdef ENABLE_TEXT_ENHANCE
+        return fUTF16IndexForUTF8Index.at(index, [this](size_t i, size_t size) {
+            crashdump::ReportFatalBounds("ParagraphImpl::getUTF16Index", i, size,
+                                         const_cast<ParagraphImpl&>(*this));
+        });
+#else
         return fUTF16IndexForUTF8Index[index];
+#endif
     }
 
 #ifdef ENABLE_TEXT_ENHANCE
@@ -454,13 +464,27 @@ public:
     SkSpan<Cluster> clusters(ClusterRange clusterRange);
     Cluster& cluster(ClusterIndex clusterIndex);
     ClusterIndex clusterIndex(TextIndex textIndex) {
+#ifdef ENABLE_TEXT_ENHANCE
+        auto clusterIndex = this->fClustersIndexFromCodeUnit.at(textIndex, [this](size_t index, size_t size) {
+            crashdump::ReportFatalBounds("ParagraphImpl::clusterIndex", index, size, *this);
+        });
+        SkASSERT(clusterIndex != EMPTY_INDEX);
+        return clusterIndex;
+#else
         auto clusterIndex = this->fClustersIndexFromCodeUnit[textIndex];
         SkASSERT(clusterIndex != EMPTY_INDEX);
         return clusterIndex;
+#endif
     }
     Run& run(RunIndex runIndex) {
         SkASSERT(runIndex < SkToSizeT(fRuns.size()));
+#ifdef ENABLE_TEXT_ENHANCE
+        return fRuns.at(runIndex, [this](size_t index, size_t size) {
+            crashdump::ReportFatalBounds("ParagraphImpl::run", index, size, *this);
+        });
+#else
         return fRuns[runIndex];
+#endif
     }
 
     Run& runByCluster(ClusterIndex clusterIndex);
