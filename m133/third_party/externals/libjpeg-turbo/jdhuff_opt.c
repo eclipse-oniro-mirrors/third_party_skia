@@ -188,7 +188,7 @@ start_pass_huff_decoder_tbl2(j_decompress_ptr cinfo)
 }
 
 LOCAL(void)
-jpeg_make_d_ac_derived_tbl(JHUFF_TBL *htbl, d_derived_tbl2 *dtbl, const unsigned int* huffcode)
+jpeg_make_d_ac_derived_tbl(j_decompress_ptr cinfo, JHUFF_TBL *htbl, d_derived_tbl2 *dtbl, const unsigned int* huffcode)
 {
   // Look up tables for AC, index is huffman code, value is the symbol and the length
   // htbl->bits[l], number of symbol that of which the code length is l
@@ -234,6 +234,7 @@ jpeg_make_d_ac_derived_tbl(JHUFF_TBL *htbl, d_derived_tbl2 *dtbl, const unsigned
   int base = 1 << HUFF_LOOKAHEAD_OPT;
   int short_tbl_index = 0xFFFFFFFF;
   int cur_long_tbl_base = 1 << HUFF_LOOKAHEAD_OPT;
+  int prev_size = 0;
   int left;
   int offset_bit = 0;
   int first = p;  // the index of the first code of this length.
@@ -252,13 +253,38 @@ jpeg_make_d_ac_derived_tbl(JHUFF_TBL *htbl, d_derived_tbl2 *dtbl, const unsigned
       // check if a new 2nd tbl should be created
       if (lookbits != short_tbl_index) {
         short_tbl_index = lookbits;
-        cur_long_tbl_base += offset;
+        /* Each subtable is allocated at its full theoretical height
+         * (2^offset_bit), exactly as the decoder's mask assumes. Advancing by
+         * the previous subtable's full height (rather than by the number of
+         * entries actually written) keeps the recorded height and the
+         * allocated length consistent, so the decoder can never index past the
+         * subtable.
+         */
+        cur_long_tbl_base += prev_size;
         offset = 0;
         offset_bit = l - HUFF_LOOKAHEAD_OPT;
         left = (1 << offset_bit) - (htbl->bits[l] - (p - first));
         while (offset_bit + HUFF_LOOKAHEAD_OPT < max_code_len && left > 0) {
           offset_bit++;
           left = (left << 1) - htbl->bits[offset_bit + HUFF_LOOKAHEAD_OPT];
+        }
+        prev_size = 1 << offset_bit;
+        /* Defensive bound: the sizing macros in jdhuff_opt.h prove this never
+         * triggers for a legal table, but keep the builder from ever writing
+         * past the reserved slot if a future change breaks that invariant.
+         */
+        if (cur_long_tbl_base + prev_size > HUFF_INVALID_LOOKUP_INDEX)
+          ERREXIT(cinfo, JERR_BAD_HUFF_TABLE);
+        /* Pre-fill the whole subtable with an invalid entry: COEF_BITS is 0xF
+         * and ZERO_NUM1 is 0, so the existing AC fast-path termination check
+         * handles unused slots without a separate bounds check. NB is the
+         * subtable's maximum code length so the invalid code is consumed.
+         */
+        {
+          int sentinel = MAKE_COEF_BITS(0xF) |
+                         MAKE_NB(offset_bit + HUFF_LOOKAHEAD_OPT);
+          for (ctr = 0; ctr < prev_size; ctr++)
+            dtbl->lookup[cur_long_tbl_base + ctr] = sentinel;
         }
       }
       base = cur_long_tbl_base;
@@ -384,15 +410,30 @@ jpeg_make_d_derived_tbl_common(j_decompress_ptr cinfo, boolean isDC, int tblno,
 
   if (use_tbl2) {
     d_derived_tbl2 *dtbl2 = (d_derived_tbl2 *)dtbl;
-    for (i = 0; i < (1 << HUFF_LOOKAHEAD_OPT); i++) {
-      dtbl2->lookup[i] = (HUFF_LOOKAHEAD_OPT + 1) << HUFF_LOOKAHEAD_OPT;
+    {
+      unsigned int invalid_desc =
+        MAKE_BASE(HUFF_INVALID_LOOKUP_INDEX) |
+        MAKE_NB(HUFF_LOOKAHEAD_OPT + 1) |
+        MAKE_EXTRA_BITS(0);
+      for (i = 0; i < (1 << HUFF_LOOKAHEAD_OPT); i++) {
+        dtbl2->lookup[i] = invalid_desc;
+      }
     }
     for (; i < (1 << HUFF_LOOKAHEAD_OPT) + HUFF_CODE_LARGE_LONG_ALIGNED; i++) {
       dtbl2->lookup[i] = 0;
     }
+    /* The reserved slot must stay an invalid entry: every first-level prefix
+     * not covered by a code points here, and the AC fast path indexes the
+     * second-level table with it.  The zeroing above clears this slot too,
+     * and the AC builder never rewrites it, so restore it here for both the
+     * AC and DC cases.  COEF_BITS 0xF with ZERO_NUM 0 drives the existing
+     * "bad data, stop this block" branch without touching the decoder.
+     */
+    dtbl2->lookup[HUFF_INVALID_LOOKUP_INDEX] =
+      MAKE_COEF_BITS(0xF) | MAKE_NB(HUFF_LOOKAHEAD_OPT + 1);
 
     if (!isDC) {
-      jpeg_make_d_ac_derived_tbl(htbl, dtbl2, huffcode);
+      jpeg_make_d_ac_derived_tbl(cinfo, htbl, dtbl2, huffcode);
     } else {
       for (i = 0; i < (1 << HUFF_LOOKAHEAD_OPT); i++)
         dtbl2->lookup[i] = (HUFF_LOOKAHEAD_OPT + 1) << HUFF_LOOKAHEAD_OPT;
