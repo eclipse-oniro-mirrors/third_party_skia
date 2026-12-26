@@ -2097,6 +2097,9 @@ optional("typeface_freetype") {
   } else {
     external_deps += [ "bounds_checking_function:libsec_shared" ]
   }
+  if (is_ohos) {
+    external_deps += [ "hilog:libhilog" ]
+  }
 
   sources = skia_ports_freetype_sources
   sources_for_tests = [ "tests/FontScanner_FreeTypeTest.cpp" ]
