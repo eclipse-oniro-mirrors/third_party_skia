@@ -14,13 +14,41 @@
 #define MAX_HUFF_CODE_LEN 16
 
 #define HUFF_LOOKAHEAD_OPT  10      /* # of bits of lookahead  9-13 maybe */
-#define HUFF_AC_SYMBOLS 192
+#if (HUFF_LOOKAHEAD_OPT < 1) || (HUFF_LOOKAHEAD_OPT >= MAX_HUFF_CODE_LEN)
+#error HUFF_LOOKAHEAD_OPT must be in [1, MAX_HUFF_CODE_LEN)
+#endif
+/* A JPEG AC/DC Huffman table can legally contain up to 256 symbols; size the
+ * second-level table for that worst case so that a full-height subtable for
+ * every prefix always fits (see jpeg_make_d_ac_derived_tbl)
+ */
+#define HUFF_AC_SYMBOLS 256
 
-#define HUFF_L_REM (16 - HUFF_LOOKAHEAD_OPT)
-#define HUFF_L_DUP ((1 << HUFF_L_REM) - (HUFF_L_REM + 1))
-#define HUFF_L_UNUSED ((1 << HUFF_L_REM) - (1 << ((HUFF_L_REM)/2)) - (1 << ((HUFF_L_REM + 1)/2)) + 1)
-#define HUFF_L_SIZE (HUFF_AC_SYMBOLS + HUFF_L_DUP + HUFF_L_UNUSED)
+#define HUFF_L_REM (MAX_HUFF_CODE_LEN - HUFF_LOOKAHEAD_OPT)
+/* Rigorous worst-case size of the second-level region for HUFF_AC_SYMBOLS
+ * codes. The builder allocates exactly one subtable per occupied
+ * HUFF_LOOKAHEAD_OPT-bit prefix, and the subtable height equals the maximum
+ * code length in that prefix. A prefix whose maximum length is L+r contains
+ * at least one of the n_r codes of that length; those codes touch at most
+ * ceil(n_r / 2^r) + 1 prefixes, each costing 2^r entries, so
+ *
+ * contribution_r <= (ceil(n_r / 2^r) + 1) * 2^r <= n_r + 2^(r+1) - 1.
+ *
+ * Summing r = 1..HUFF_L_REM gives T <= N + 2^(HUFF_L_REM+2) - 4 - HUFF_L_REM
+ * = 256 + 246 = 502 entries (512 after alignment) for L = 10
+ */
+#define HUFF_L_EXTRA ((1 << (HUFF_L_REM + 2)) - 4 - HUFF_L_REM)
+#define HUFF_L_SIZE (HUFF_AC_SYMBOLS + HUFF_L_EXTRA)
 #define HUFF_CODE_LARGE_LONG_ALIGNED (HUFF_L_SIZE + (-HUFF_L_SIZE & 0xf))
+/* One sparse slot at the end of the second-level tables is reserved as a
+ * universal "invalid code" entry. Unused first-level prefixes point here so
+ * that malformed input terminates through the existing exception branch
+ * instead of being misread as a short code
+ */
+#define HUFF_INVALID_LOOKUP_INDEX \
+  ((1 << HUFF_LOOKAHEAD_OPT) + HUFF_CODE_LARGE_LONG_ALIGNED - 1)
+#if HUFF_INVALID_LOOKUP_INDEX > 0xFFFF
+#error HUFF_INVALID_LOOKUP_INDEX must fit in the 16-bit BASE field
+#endif
 
 #define COEF_BITS_OFFSET 0
 #define COEF_BITS_BITS 4
