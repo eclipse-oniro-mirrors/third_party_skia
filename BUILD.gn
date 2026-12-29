@@ -94,6 +94,10 @@ if (is_arkui_x) {
     include_dirs = [ "${skia_third_party_dir}/externals/piex" ]
   }
 
+  config("libwebp_config") {
+    include_dirs = [ "${skia_third_party_dir}/externals/libwebp/src" ]
+  }
+
   template("make_skia_deps") {
     forward_variables_from(invoker, "*")
     ohos_source_set("skia_$platform") {
@@ -186,6 +190,7 @@ if (is_arkui_x) {
       "${skia_root_dir}:icu_config",
       ":oboe_config",
       ":piex_config",
+      ":libwebp_config",
     ]
     configs = skia_library_configs
     if (enhanced_opt) {
