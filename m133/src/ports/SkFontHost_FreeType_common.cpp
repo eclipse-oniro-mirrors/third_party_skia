@@ -23,6 +23,9 @@
 #include "src/core/SkFDot6.h"
 #include "src/core/SkSwizzlePriv.h"
 #include "src/core/SkTHash.h"
+#ifdef ENABLE_TEXT_ENHANCE
+#include "include/core/SkLog.h"
+#endif
 
 #include <algorithm>
 #include <utility>
@@ -503,6 +506,13 @@ struct OpaquePaintHasher {
 using VisitedSet = THashSet<FT_OpaquePaint, OpaquePaintHasher>;
 
 bool generateFacePathCOLRv1(FT_Face face, SkGlyphID glyphID, SkPath* path);
+
+#ifdef ENABLE_TEXT_ENHANCE
+// The COLRv1 paint graph is traversed recursively. A structurally valid graph
+// can still nest deeply enough to exhaust the thread stack, so cap the nesting
+// level. The limit matches HarfBuzz's COLRv1 nesting cap.
+constexpr int kMaxCOLRv1PaintDepth = 64;
+#endif
 
 inline float SkColrV1AlphaToFloat(uint16_t alpha) { return (alpha / float(1 << 14)); }
 
@@ -1248,6 +1258,12 @@ bool colrv1_traverse_paint(SkCanvas* canvas,
     if (activePaints->contains(opaquePaint)) {
         return true;
     }
+#ifdef ENABLE_TEXT_ENHANCE
+    if (activePaints->count() >= kMaxCOLRv1PaintDepth) {
+        SK_LOGW("colrv1_traverse_paint max depth exceeded");
+        return false;
+    }
+#endif
 
     activePaints->add(opaquePaint);
     SK_AT_SCOPE_EXIT(activePaints->remove(opaquePaint));
@@ -1448,6 +1464,12 @@ bool colrv1_traverse_paint_bounds(SkMatrix* ctm,
     if (activePaints->contains(opaquePaint)) {
         return false;
     }
+#ifdef ENABLE_TEXT_ENHANCE
+    if (activePaints->count() >= kMaxCOLRv1PaintDepth) {
+        SK_LOGW("colrv1_traverse_paint_bounds max depth exceeded");
+        return false;
+    }
+#endif
 
     activePaints->add(opaquePaint);
     SK_AT_SCOPE_EXIT(activePaints->remove(opaquePaint));
